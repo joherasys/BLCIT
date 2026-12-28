@@ -1,0 +1,35 @@
+/* What the windows share. */
+#ifndef APP_H
+#define APP_H
+#include "vault.h"
+extern HINSTANCE hin; extern HWND hmain; extern HFONT font; extern Vault *vlt;
+int  dpi(int v);
+void app_clip(const wchar_t *s, size_t n);                 /* kept out of clipboard history; cleared when the vault locks */
+int  app_ask_name(const wchar_t *title, const wchar_t *note, wchar_t *name, int cap);
+void app_changed(void);                                    /* the vault's list has changed */
+
+enum { G_CSV, G_XLSX, G_JSON, G_LINES };                   /* grid.c: tables */
+HWND grid_create(HWND parent);
+void grid_font(void);
+void grid_open(File *f, const wchar_t *name, int kind);
+void grid_close(void);
+int  grid_busy(void);
+void grid_command(int id);
+int  grid_key(MSG *m);
+void grid_menu(HMENU m);
+
+#define TEXT_MAX (16u << 20)                               /* text.c: bigger text opens in the table view, one line per row */
+HWND text_create(HWND parent);
+void text_font(void);
+int  text_open(File *f, const u8 id[16], int readonly);    /* 0 = this is not text */
+int  text_save(void);
+int  text_dirty(void);
+void text_close(void);
+void text_command(int id);
+int  text_key(MSG *m);
+
+HWND img_create(HWND parent);                              /* image.c: pictures */
+int  img_open(File *f);
+void img_close(void);
+void img_command(int id);
+#endif
