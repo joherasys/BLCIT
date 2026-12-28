@@ -19,9 +19,11 @@ const char *view_open(File *f);       /* the whole file as read-only memory; dam
 void  view_close(const char *p);
 
 /* ---------- the vault ---------- */
-typedef struct { u8 id[16], key[32], sha[32]; u64 size, added, modified; wchar_t *name; int missing; } Item;  /* name uses / for folders */
+typedef struct { u64 off, len; } Ext;                      /* a stretch of a single-file vault */
+typedef struct { u8 id[16], key[32], sha[32]; u64 size, added, modified; wchar_t *name; int missing;                 /* name uses / for folders */
+    u8 fid[16]; u64 ntime, alive; wchar_t dev[32]; u8 *hist; int nh; Ext *ext, rec; int next; } Item;                /* single-file vaults: id is this version, fid the file */
 typedef struct Vault Vault;
-enum { V_OK, V_NOFILE, V_DAMAGED, V_BADKEY, V_INUSE, V_IOERR, V_NOMEM, V_NEWER };
+enum { V_OK, V_NOFILE, V_DAMAGED, V_BADKEY, V_INUSE, V_IOERR, V_NOMEM, V_NEWER, V_LOCKED };
 enum { CODE_OK, CODE_WRONG, CODE_USED, CODE_WAIT };
 
 int  vault_exists(const wchar_t *dir);
@@ -59,5 +61,27 @@ int  vault_import(Vault *v, const wchar_t *path, const wchar_t *name, Source *s,
 int  source_scramble(Source *s);      /* ruins, renames and deletes the original; returns ORIG_... */
 void source_close(Source *s);
 int  vault_export(Vault *v, const u8 id[16], const wchar_t *path, Prog *pr);
-int  vault_backup(Vault *v, const wchar_t *dir, Prog *pr, int *copied);   /* also brings back files the vault has lost */
+int  vault_backup(Vault *v, const wchar_t *to, Prog *pr, int *copied);    /* to: a folder for a folder vault, a file for a single-file one */
+
+/* ---------- single-file vaults ---------- */
+#define LABEL_MAX 40
+int  vault_is_file(Vault *v);
+const wchar_t *vault_label(Vault *v);                      /* the vault's own name */
+void vault_code10(const u8 vid[16], wchar_t o[11]);        /* the 10 characters every copy of a vault shares */
+/* Wrong passwords since the vault was last opened. After TRY_MAX only the recovery key works. Nothing is ever erased. */
+#define TRY_MAX 7
+typedef struct { char magic[8]; u32 count, zero; u64 seq, when[TRY_MAX]; u8 sha[32]; } Tries;
+extern wchar_t vault_tries_dir[];                          /* where the count is kept for folder vaults, which are left as they are; empty = not counted */
+void vault_tries(const wchar_t *path, Tries *t);
+int  vault_tries_clear(Vault *v, Tries *was);              /* after a full unlock */
+void vault_code_of(Vault *v, wchar_t o[11]);
+int  vault_peek(const wchar_t *path, wchar_t label[64], wchar_t code[11]);     /* what can be known without the password */
+int  vault_make(const wchar_t *path, const wchar_t *label, const u8 vid[16], const char *password, const u8 totp[20], const u8 rec[20], Vault **out);
+int  vault_convert(Vault *old, const wchar_t *path, const wchar_t *label, Prog *pr, int *files, int *missing);       /* only reads the old vault */
+typedef struct { int added, updated, both, renamed, delThere, delHere; } Merge;     /* delThere: deleted in the other copy but still here */
+int  vault_merge(Vault *v, const wchar_t *path, int apply, int alsoDelete, Merge *m, Prog *pr);
+u64  vault_slack(Vault *v);                                /* bytes that shrinking could give back */
+int  vault_shrink(Vault *v, Prog *pr);
+extern u64 vault_limit;                                   /* tests only: pretend the drive cannot hold bigger files */
+extern void (*vault_tap)(int op, u64 off, const void *p, size_t n);        /* tests only: sees every write (0), flush (1) and cut (2) */
 #endif

@@ -1,4 +1,4 @@
-#include "zip.h"
+#include "blackbox.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,9 +10,6 @@ static int fail(Prog *pr, const wchar_t *m) {
     if (InterlockedCompareExchange(&pr->failed, 1, 0) == 0) lstrcpynW(pr->err, m, 400);
     return 0;
 }
-static u32 g16(const u8 *p) { return p[0] | p[1] << 8; }
-static u32 g32(const u8 *p) { return g16(p) | g16(p + 2) << 16; }
-static u64 g64(const u8 *p) { return g32(p) | (u64)g32(p + 4) << 32; }
 
 /* ---------- CRC-32, 8 bytes at a time ---------- */
 static u32 T[8][256]; static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
@@ -322,183 +319,61 @@ int zip_make(Vault *v, const u8 (*ids)[16], int n, const wchar_t *name, Prog *pr
     return wr_done(w, name, 0, NULL, 1, id) ? 1 : fail(pr, FULL);
 }
 
-/* ---------- opening archives ---------- */
+/* ---------- opening archives: the Black Box does the work (blackbox.c, kid.c) ---------- */
 static int ends(const wchar_t *s, const wchar_t *t) { size_t a = wcslen(s), b = wcslen(t); return a > b && !lstrcmpiW(s + a - b, t); }
 int archive_kind(const wchar_t *n) {
+    static const wchar_t *more[] = { L".7z", L".rar", L".xz", L".txz", L".bz2", L".tbz2", L".zst", L".cab" };
     if (ends(n, L".zip")) return AR_ZIP;
+    if (ends(n, L".bin")) return AR_BIN;
     if (ends(n, L".tar.gz") || ends(n, L".tgz")) return AR_TGZ;
+    for (int i = 0; i < 8; i++) if (ends(n, more[i])) return AR_MORE;
     return ends(n, L".gz") ? AR_GZ : ends(n, L".tar") ? AR_TAR : AR_NONE;
 }
-typedef struct { u8 (*id)[16]; int n, cap; } Ids;
-typedef struct {
-    Vault *v; Prog *pr; Ids got; const wchar_t *err; wchar_t base[700];  /* base: folder the files go into */
-    Io *io; u64 at, end;                                                 /* source */
-    Wr *w; u64 left; u32 crc; u64 out;                                   /* the file being written */
-    u8 blk[512]; int nb; u64 pad; wchar_t nm[1300]; int zeros, kind, any; Bytes meta; char *longName, *paxName; u64 paxSize; int hasPax; u64 mtime;     /* tar */
-} Ex;
-static int get(void *c, u8 *p, size_t cap) {
-    Ex *x = c; if (x->pr->cancel) return -1;
-    size_t k = x->end - x->at < cap ? (size_t)(x->end - x->at) : cap; if (!k) return 0;
-    if (!io_read(x->io, x->at, p, k)) { x->err = L"This file is damaged in the vault and could not be decrypted."; return -1; }
-    x->at += k; InterlockedExchangeAdd64(&x->pr->done, k); return (int)k;
+#define NAME_CAP 600
+struct Peek { File *f; wchar_t *lazy; char *pass; int single; PeekItem *it; int n, cap; };      /* lazy: f is a .zip, and .at is the place in its list. Otherwise .at is where the file starts in f */
+Peek *peek_new(File *f) { Peek *a = f ? calloc(1, sizeof *a) : NULL; if (a) a->f = file_ref(f); return a; }
+int peek_add(Peek *a, const wchar_t *name, const PeekItem *t) {
+    wchar_t c[NAME_CAP]; name_clean(name, c, NAME_CAP); if (!c[0]) return 1;
+    if (a->n == a->cap) { int k = a->cap * 2 + 64; PeekItem *z = realloc(a->it, k * sizeof *z); if (!z) return 0; a->it = z; a->cap = k; }
+    a->it[a->n] = *t; return (a->it[a->n].name = _wcsdup(c)) && ++a->n;
 }
-static int open_out(Ex *x) { x->crc = 0; x->out = 0; if (!(x->w = wr_new(x->v))) { x->err = FULL; return 0; } return 1; }
-static int put_out(void *c, const u8 *p, size_t n) {
-    Ex *x = c; if (x->pr->cancel) return 0;
-    x->crc = crc32_add(x->crc, p, n); x->out += n; if (!wr_add(x->w, p, n)) { x->err = FULL; return 0; } return 1;
+void peek_lazy(Peek *a, const wchar_t *name, const char *pass) { a->lazy = _wcsdup(name); a->pass = pass ? _strdup(pass) : NULL; }
+void peek_pass(Peek *a, const char *pass) { if (!a->lazy) return; if (a->pass) SecureZeroMemory(a->pass, strlen(a->pass)); free(a->pass); a->pass = _strdup(pass); }
+int peek_count(const Peek *a) { return a->n; }
+const PeekItem *peek_item(const Peek *a, int i) { return &a->it[i]; }
+int peek_single(const Peek *a) { return a->single; }
+void peek_free(Peek *a) { if (!a) return; file_free(a->f); for (int i = 0; i < a->n; i++) { SecureZeroMemory(a->it[i].name, wcslen(a->it[i].name) * 2); free(a->it[i].name); } if (a->pass) SecureZeroMemory(a->pass, strlen(a->pass)); free(a->pass); free(a->lazy); free(a->it); free(a); }
+Peek *peek_with(File *f, const wchar_t *name, BoxHow *how, Prog *pr) {
+    int k = archive_kind(name); const wchar_t *d = wcsrchr(name, '.'); if (k == AR_ZIP) { Peek *z = zip_look(f, name, how, pr); if (z && !z->n) { peek_free(z); z = NULL; how->code = B_EMPTY; } if (!z && how->code != B_STOP) fail(pr, bb_why(how->code)); return z; }
+    Peek *a = bb_open(f, NULL, name, how, pr); if (a) a->single = a->n == 1 && (k == AR_GZ || (k == AR_MORE && (!lstrcmpiW(d, L".xz") || !lstrcmpiW(d, L".bz2") || !lstrcmpiW(d, L".zst"))) || (k == AR_BIN && !wcschr(a->it[0].name, '/'))); return a;
 }
-static int close_out(Ex *x, const wchar_t *name, u64 mtime) {
-    wchar_t full[2048]; swprintf(full, 2048, L"%ls%ls%ls", x->base, x->base[0] ? L"/" : L"", name);
-    if (x->got.n == x->got.cap) { int c = x->got.cap * 2 + 64; void *z = realloc(x->got.id, (size_t)c * 16); if (!z) { x->err = NOMEM; return 0; } x->got.id = z; x->got.cap = c; }
-    Wr *w = x->w; x->w = NULL;
-    if (!wr_done(w, full, mtime, NULL, 0, x->got.id[x->got.n])) { x->err = FULL; return 0; }
-    x->got.n++; return 1;
-}
-static void wide_name(const char *p, int n, int utf, wchar_t *o, int cap) {
-    int k = n ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, n, o, cap - 1) : 0;
-    if (n && !k) k = MultiByteToWideChar(utf ? CP_ACP : 437, 0, p, n, o, cap - 1);
-    o[k] = 0;
-}
-static u64 unix_time(u64 s) { return s && s < 0x3FFFFFFFFull ? s * 10000000 + 116444736000000000ull : 0; }
-
-static int unzip(Ex *x) {
-    u64 size = x->end; u32 n = size < 66000 ? (u32)size : 66000; u8 *t = malloc(n + 1), *d = NULL; In *in = malloc(sizeof *in); int ok = 0, i;
-    if (!t || !in) { x->err = NOMEM; goto out; }
-    if (n < 22 || !io_read(x->io, size - n, t, n)) goto out;
-    for (i = (int)n - 22; i >= 0 && g32(t + i) != 0x06054b50; i--) {}
-    if (i < 0) goto out;
-    u64 cnt = g16(t + i + 10), len = g32(t + i + 12), off = g32(t + i + 16);
-    if ((cnt == 0xFFFF || len == BIG || off == BIG) && i >= 20 && g32(t + i - 20) == 0x07064b50) {
-        u8 z[56]; u64 at = g64(t + i - 12); if (at > size || size - at < 56 || !io_read(x->io, at, z, 56) || g32(z) != 0x06064b50) goto out;
-        cnt = g64(z + 32); len = g64(z + 40); off = g64(z + 48);
-    }
-    if (len > (256u << 20) || off > size || size - off < len || cnt > len / 46 || !(d = malloc((size_t)len + 1)) || (len && !io_read(x->io, off, d, (size_t)len))) goto out;
-    for (u64 p = 0; cnt--;) {
-        if (len - p < 46 || g32(d + p) != 0x02014b50) goto out;
-        const u8 *q = d + p; u32 nl = g16(q + 28), xl = g16(q + 30), cl = g16(q + 32), fl = g16(q + 8), me = g16(q + 10), crc = g32(q + 16); u64 cs = g32(q + 20), us = g32(q + 24), lo = g32(q + 42); u8 h[30]; wchar_t nm[1300];
-        if (len - p - 46 < (u64)nl + xl + cl) goto out;
-        for (u32 a = 0; a + 4 <= xl;) {
-            const u8 *f = q + 46 + nl + a; u32 l = g16(f + 2), k = 4; if (a + 4 + l > xl) break;
-            if (g16(f) == 1) { if (us == BIG && k + 8 <= l + 4) { us = g64(f + k); k += 8; } if (cs == BIG && k + 8 <= l + 4) { cs = g64(f + k); k += 8; } if (lo == BIG && k + 8 <= l + 4) lo = g64(f + k); }
-            a += 4 + l;
-        }
-        p += 46 + (u64)nl + xl + cl;
-        if (!nl || q[46 + nl - 1] == '/' || q[46 + nl - 1] == '\\') continue;     /* a folder */
-        if (fl & 1) { x->err = L"This zip file is locked with a password, which BLCIT cannot open."; goto out; }
-        if (me != 0 && me != 8) { x->err = L"This zip file uses a compression type that BLCIT cannot open."; goto out; }
-        if (lo > size || size - lo < 30 || !io_read(x->io, lo, h, 30) || g32(h) != 0x04034b50) goto out;
-        x->at = lo + 30 + g16(h + 26) + g16(h + 28); if (x->at > size || size - x->at < cs) goto out;
-        x->end = x->at + cs; if (!open_out(x)) goto out;
-        int good = 0;
-        if (me == 8) { memset(in, 0, offsetof(In, in)); in->at = in->n = 0; in->bits = 0; in->nb = in->eof = 0; in->get = get; in->gx = x; good = inflate(in, put_out, x) == 1; }
-        else { int k; while ((k = get(x, in->in, sizeof in->in)) > 0 && put_out(x, in->in, k)) {} good = k == 0; }
-        x->end = size;
-        if (!good || x->crc != crc || x->out != us) goto out;
-        FILETIME a, b; u64 mt = 0; if (DosDateTimeToFileTime((WORD)g16(q + 14), (WORD)g16(q + 12), &a) && LocalFileTimeToFileTime(&a, &b)) mt = (u64)b.dwHighDateTime << 32 | b.dwLowDateTime;
-        wide_name((char *)q + 46, nl, fl >> 11 & 1, nm, 1300); if (!close_out(x, nm, mt)) goto out;
-    }
-    ok = 1;
-out:
-    free(t); free(d); if (in) SecureZeroMemory(in, sizeof *in);
-    free(in); return ok;
+Peek *peek_open(File *f, const wchar_t *name, Prog *pr) { BoxHow how = {0}; return peek_with(f, name, &how, pr); }
+File *peek_read(Peek *a, int i, Prog *pr) {
+    const PeekItem *t = &a->it[i]; if (a->lazy) return zip_take(a->f, a->lazy, a->pass, t, pr);
+    File *o = temp_new(); Io *io = io_open(a->f); u8 *b = malloc(1u << 20); int ok = o && io && b; u64 at = 0; if (!ok) fail(pr, NOMEM);
+    InterlockedExchange64(&pr->done, 0); InterlockedExchange64(&pr->total, t->size + 1);
+    while (ok && at < t->size) { size_t k = t->size - at < (1u << 20) ? (size_t)(t->size - at) : 1u << 20; if (pr->cancel) ok = 0; else if (!io_read(io, t->at + at, b, k)) ok = fail(pr, DAMAGED); else if (!file_add(o, b, k)) ok = fail(pr, L"There is not enough free disk space to open this file."); at += k; InterlockedExchangeAdd64(&pr->done, k); }
+    if (b) SecureZeroMemory(b, 1u << 20);
+    free(b); io_close(io); if (!ok) { file_free(o); o = NULL; } return o;
 }
 
-/* tar arrives as a stream of bytes, from the file itself or out of the .gz */
-static u64 tar_num(const u8 *p, int n) {
-    u64 v = 0; if (*p & 0x80) { v = *p & 0x7F; while (--n) v = v << 8 | *++p; return v; }
-    while (n && *p == ' ') { p++; n--; }
-    while (n-- && *p >= '0' && *p <= '7') v = v << 3 | (*p++ - '0');
-    return v;
+/* extracting into the vault: all of it, or nothing */
+typedef struct { Vault *v; Wr *w; u8 (*id)[16]; int n, cap; wchar_t name[NAME_CAP]; u64 mtime; } Ex;
+static int ex_entry(void *c, const wchar_t *name, u64 mtime) { Ex *x = c; lstrcpynW(x->name, name, NAME_CAP); x->mtime = mtime; return (x->w = wr_new(x->v)) != NULL; }
+static int ex_data(void *c, const u8 *p, size_t n) { return wr_add(((Ex *)c)->w, p, n); }
+static int ex_end(void *c) {
+    Ex *x = c; if (x->n == x->cap) { int k = x->cap * 2 + 64; void *z = realloc(x->id, (size_t)k * 16); if (!z) return 0; x->id = z; x->cap = k; }
+    Wr *w = x->w; x->w = NULL; return wr_done(w, x->name, x->mtime, NULL, 0, x->id[x->n]) && ++x->n;
 }
-static void pax(Ex *x) {                                                 /* "27 path=some/name\n" records */
-    char *p = (char *)x->meta.b, *e = p + x->meta.n;
-    while (p < e) {
-        char *z, *s = p; size_t l = strtoul(p, &z, 10); if (!l || *z != ' ' || l > (size_t)(e - s) || s[l - 1] != '\n') break;
-        s[l - 1] = 0; z++;
-        if (!strncmp(z, "path=", 5)) { free(x->paxName); x->paxName = _strdup(z + 5); }
-        else if (!strncmp(z, "size=", 5)) { x->paxSize = strtoull(z + 5, NULL, 10); x->hasPax = 1; }
-        p = s + l;
-    }
+int archive_unpack(Vault *v, const u8 id[16], BoxHow *how, Prog *pr, int *count) {
+    Item it; Ex x = { .v = v }; wchar_t into[NAME_CAP]; *count = 0; how->code = B_READ; if (!vault_item(v, id, &it)) return fail(pr, L"This file is no longer in the vault.");
+    int k = archive_kind(it.name); lstrcpynW(into, it.name, NAME_CAP); wchar_t *s = wcsrchr(into, '/'), *d = wcsrchr(into, '.');
+    if (k == AR_GZ || (k == AR_MORE && ends(it.name, L".zst")) || (k == AR_MORE && (ends(it.name, L".xz") || ends(it.name, L".bz2")) && !ends(it.name, L".tar.xz") && !ends(it.name, L".tar.bz2"))) { if (s) *s = 0; else into[0] = 0; }      /* one file, next to where it was */
+    else { if (d) *d = 0; if (ends(into, L".tar")) into[wcslen(into) - 4] = 0; }                /* "notes.zip" goes into "notes" */
+    File *f = vault_file(v, id); int ok = f && bb_extract(f, it.name, into, how, pr, ex_entry, ex_data, ex_end, &x) > 0; file_free(f); free(it.name);
+    if (ok && !vault_save(v)) { ok = 0; how->code = B_FULL; }
+    if (x.w) wr_drop(x.w);
+    if (!ok) { if (x.n) vault_delete(v, (const u8 (*)[16])x.id, x.n); if (!pr->cancel) fail(pr, bb_why(how->code)); } else *count = x.n;
+    free(x.id); return ok;
 }
-static int tar_end(Ex *x) {                                              /* the current entry has all its bytes */
-    int ok = 1;
-    if (x->kind == 1) ok = close_out(x, x->nm, x->mtime);
-    else if (x->kind == 2) { badd(&x->meta, "", 1); if (x->meta.bad) ok = 0; else { free(x->longName); x->longName = _strdup((char *)x->meta.b); } }
-    else if (x->kind == 3) { badd(&x->meta, "", 1); if (x->meta.bad) ok = 0; else { x->meta.n--; pax(x); } }
-    x->kind = 0; return ok;
-}
-static int tar_head(Ex *x) {
-    u8 *h = x->blk; u32 sum = 0, i; for (i = 0; i < 512 && !h[i]; i++) {}
-    if (i == 512) { x->zeros++; return 1; }
-    if (x->zeros) return 1;                                              /* padding after the end */
-    for (i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? ' ' : h[i];
-    if (sum != tar_num(h + 148, 8)) { x->err = DAMAGED; return 0; }
-    char nm[260]; int ustar = !memcmp(h + 257, "ustar", 5) && h[262] != ' '; u64 size = tar_num(h + 124, 12); char t = (char)h[156]; x->any = 1;
-    if (x->hasPax && t != 'x' && t != 'g') { size = x->paxSize; x->hasPax = 0; }
-    x->left = size; x->pad = (512 - size % 512) % 512; x->mtime = unix_time(tar_num(h + 136, 12)); x->meta.n = 0;
-    if (t == 'L' || t == 'x') { x->kind = t == 'L' ? 2 : 3; if (size > (1u << 20)) { x->err = DAMAGED; return 0; } }
-    else if (t == '0' || !t || t == '7') {
-        snprintf(nm, sizeof nm, ustar && h[345] ? "%.155s/%.100s" : "%.0s%.100s", ustar && h[345] ? (char *)h + 345 : "", (char *)h);
-        const char *s = x->paxName ? x->paxName : x->longName ? x->longName : nm; int l = (int)strlen(s); if (l > 1200) l = 1200;
-        wide_name(s, l, 1, x->nm, 1300); x->kind = l && s[l - 1] == '/' ? 4 : 1; if (x->kind == 1 && !open_out(x)) return 0;
-    } else x->kind = 4;                                                  /* folders, links and devices are skipped */
-    if (t != 'L' && t != 'x' && t != 'g') { free(x->longName); free(x->paxName); x->longName = x->paxName = NULL; }
-    return x->left || tar_end(x);
-}
-static int put_tar(void *c, const u8 *p, size_t n) {
-    Ex *x = c;
-    while (n) {
-        if (x->left) {
-            size_t k = x->left < n ? (size_t)x->left : n;
-            if (x->kind == 1) { if (!put_out(x, p, k)) return 0; } else if (x->kind == 2 || x->kind == 3) badd(&x->meta, p, k);
-            else if (x->pr->cancel) return 0;
-            p += k; n -= k; x->left -= k; if (!x->left && !tar_end(x)) return 0;
-        } else if (x->pad) { size_t k = x->pad < n ? (size_t)x->pad : n; p += k; n -= k; x->pad -= k; }
-        else { size_t k = 512 - x->nb; if (k > n) k = n; memcpy(x->blk + x->nb, p, k); x->nb += (int)k; p += k; n -= k; if (x->nb == 512) { x->nb = 0; if (!tar_head(x)) return 0; } }
-    }
-    return 1;
-}
-typedef struct { Ex *x; Put put; u32 crc, n; } Gz;
-static int put_gz(void *c, const u8 *p, size_t n) { Gz *g = c; g->crc = crc32_add(g->crc, p, n); g->n += (u32)n; return g->put(g->x, p, n); }
-static int gunzip(Ex *x, Put put) {                                      /* a .gz may hold several parts in a row */
-    In *z = calloc(1, sizeof *z); u32 v, w, fl; int ok = 0, parts = 0; if (!z) { x->err = NOMEM; return 0; }
-    z->get = get; z->gx = x;
-    for (;;) {
-        if (!take(z, 8, &v)) { ok = parts > 0 && !x->pr->cancel && !x->err; break; }
-        if (parts && v == 0) continue;                                   /* zero padding at the end */
-        if (v != 0x1F || !take(z, 8, &v) || v != 0x8B) { ok = parts > 0; break; }
-        if (!take(z, 8, &v) || v != 8 || !take(z, 8, &fl) || !take(z, 24, &v) || !take(z, 24, &v)) break;
-        if (fl & 4) { if (!take(z, 16, &v)) break; while (v--) if (!take(z, 8, &w)) goto out; }
-        for (int k = 0; k < 2; k++) if (fl & (k ? 16 : 8)) do { if (!take(z, 8, &w)) goto out; } while (w);
-        if (fl & 2 && !take(z, 16, &v)) break;
-        Gz g = { x, put, 0, 0 }; if (inflate(z, put_gz, &g) != 1) break;
-        z->bits >>= z->nb & 7; z->nb &= ~7;
-        u32 a, b, c, d; if (!take(z, 16, &a) || !take(z, 16, &b) || !take(z, 16, &c) || !take(z, 16, &d) || (a | b << 16) != g.crc || (c | d << 16) != g.n) break;
-        parts++;
-    }
-out:
-    SecureZeroMemory(z, sizeof *z); free(z); return ok;
-}
-int archive_extract(Vault *v, const u8 id[16], Prog *pr, int *count) {
-    Item it; Ex *x = calloc(1, sizeof *x); int ok = 0, kind; File *f; *count = 0;
-    if (!x) return fail(pr, NOMEM);
-    if (!vault_item(v, id, &it)) { free(x); return fail(pr, L"This file is no longer in the vault."); }
-    f = vault_file(v, id); x->io = io_open(f); x->v = v; x->pr = pr; kind = archive_kind(it.name);
-    if (x->io) {
-        x->end = file_size(f); InterlockedExchange64(&pr->total, x->end + 1); InterlockedExchange64(&pr->done, 0);
-        lstrcpynW(x->base, it.name, 600); wchar_t *dot = wcsrchr(x->base, '.'); if (dot) *dot = 0;                /* "notes.zip" goes into "notes" */
-        if (kind == AR_TGZ && ends(x->base, L".tar")) x->base[wcslen(x->base) - 4] = 0;
-        if (kind == AR_ZIP) ok = unzip(x);
-        else if (kind == AR_GZ) {
-            wchar_t nm[600]; lstrcpynW(nm, x->base, 600); x->base[0] = 0;
-            ok = open_out(x) && gunzip(x, put_out) && close_out(x, nm, it.modified);
-        } else if (kind == AR_TGZ) ok = gunzip(x, put_tar) && !x->kind && !x->nb && x->any;
-        else { u8 *b = malloc(65536); int k = -1; if (b) { while ((k = get(x, b, 65536)) > 0 && put_tar(x, b, k)) {} SecureZeroMemory(b, 65536); } free(b); ok = k == 0 && !x->kind && !x->nb && x->any; }
-        if (ok && x->got.n && !vault_save(v)) { ok = 0; x->err = FULL; }
-        if (ok && !x->got.n) { ok = 0; x->err = L"This compressed file is empty."; }
-    } else x->err = L"This file is missing from the vault folder.";
-    if (x->w) wr_drop(x->w);
-    if (!ok) { if (x->got.n) vault_delete(v, (const u8 (*)[16])x->got.id, x->got.n); if (!pr->cancel) fail(pr, x->err ? x->err : DAMAGED); } else *count = x->got.n;
-    io_close(x->io); file_free(f); free(it.name); free(x->got.id); free(x->meta.b); free(x->longName); free(x->paxName); SecureZeroMemory(x, sizeof *x); free(x);
-    return ok;
-}
+int archive_extract(Vault *v, const u8 id[16], Prog *pr, int *count) { BoxHow how = {0}; return archive_unpack(v, id, &how, pr, count); }

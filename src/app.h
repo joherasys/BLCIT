@@ -2,6 +2,7 @@
 #ifndef APP_H
 #define APP_H
 #include "vault.h"
+#include "blackbox.h"
 extern HINSTANCE hin; extern HWND hmain; extern HFONT font; extern Vault *vlt;
 int  dpi(int v);
 void app_clip(const wchar_t *s, size_t n);                 /* kept out of clipboard history; cleared when the vault locks */
@@ -29,7 +30,7 @@ void text_command(int id);
 int  text_key(MSG *m);
 
 HWND img_create(HWND parent);                              /* image.c: pictures */
-int  img_open(File *f);
+int  img_show(BoxPic *p);
 void img_close(void);
 void img_command(int id);
 #endif

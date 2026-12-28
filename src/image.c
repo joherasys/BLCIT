@@ -1,10 +1,8 @@
-/* The picture viewer: Windows decodes the picture from memory. */
-#define COBJMACROS
+/* The picture viewer. The pictures themselves are decoded in the Black Box (kid.c). */
 #include "app.h"
 #include "resource.h"
 #include <windowsx.h>
-#include <initguid.h>
-#include <wincodec.h>
+#include <string.h>
 #include <stdlib.h>
 
 static HWND hw; static HBITMAP bmp; static HDC mem; static int iw, ih, fit = 1; static double zoom = 1, ox, oy; static POINT grab; static int held; static void *bits;
@@ -53,35 +51,11 @@ void img_close(void) {
     if (bmp) DeleteObject(bmp);
     mem = NULL; bmp = NULL; bits = NULL; iw = ih = 0; fit = 1; InvalidateRect(hw, NULL, FALSE);
 }
-int img_open(File *f) {
-    u64 n = file_size(f); u8 *b; Io *io; int ok = 0; UINT w = 0, h = 0; WICBitmapTransformOptions turn = WICBitmapTransformRotate0;
-    IWICImagingFactory *k = NULL; IWICStream *s = NULL; IWICBitmapDecoder *d = NULL; IWICBitmapFrameDecode *fr = NULL; IWICMetadataQueryReader *q = NULL; IWICFormatConverter *c = NULL; IWICBitmapFlipRotator *t = NULL; IWICBitmapSource *src;
-    img_close(); if (!n || n > (512u << 20) || !(b = malloc((size_t)n))) return 0;
-    io = io_open(f); ok = io && io_read(io, 0, b, (size_t)n); io_close(io);
-    ok = ok && SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&k))
-        && SUCCEEDED(IWICImagingFactory_CreateStream(k, &s)) && SUCCEEDED(IWICStream_InitializeFromMemory(s, b, (DWORD)n))
-        && SUCCEEDED(IWICImagingFactory_CreateDecoderFromStream(k, (IStream *)s, NULL, WICDecodeMetadataCacheOnDemand, &d)) && SUCCEEDED(IWICBitmapDecoder_GetFrame(d, 0, &fr));
-    if (ok && SUCCEEDED(IWICBitmapFrameDecode_GetMetadataQueryReader(fr, &q))) {                /* phones store photos sideways with a note */
-        PROPVARIANT v; PropVariantInit(&v);
-        if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(q, L"/app1/ifd/{ushort=274}", &v)) && v.vt == VT_UI2 && v.uiVal >= 1 && v.uiVal <= 8) {
-            static const int o[9] = { 0, 0, WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate180, WICBitmapTransformFlipVertical, WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate90, WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate270 }; turn = o[v.uiVal];
-        }
-        PropVariantClear(&v);
-    }
-    ok = ok && SUCCEEDED(IWICImagingFactory_CreateFormatConverter(k, &c)) && SUCCEEDED(IWICFormatConverter_Initialize(c, (IWICBitmapSource *)fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom));
-    src = (IWICBitmapSource *)c;
-    if (ok && turn) {                                                    /* turning needs the pixels in memory first, or it is very slow */
-        IWICBitmap *m = NULL; if (SUCCEEDED(IWICImagingFactory_CreateBitmapFromSource(k, src, WICBitmapCacheOnLoad, &m))) { if (SUCCEEDED(IWICImagingFactory_CreateBitmapFlipRotator(k, &t)) && SUCCEEDED(IWICBitmapFlipRotator_Initialize(t, (IWICBitmapSource *)m, turn))) src = (IWICBitmapSource *)t; IWICBitmap_Release(m); }
-    }
-    ok = ok && SUCCEEDED(IWICBitmapSource_GetSize(src, &w, &h)) && w && h && (u64)w * h <= 250000000ull;
-    if (ok) {
-        BITMAPINFO bi = { .bmiHeader = { sizeof bi.bmiHeader, (LONG)w, -(LONG)h, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } }; HDC sc = GetDC(NULL);
-        bmp = CreateDIBSection(sc, &bi, DIB_RGB_COLORS, &bits, NULL, 0); mem = CreateCompatibleDC(sc); ReleaseDC(NULL, sc); iw = (int)w; ih = (int)h;
-        ok = bmp && mem; for (UINT y = 0; ok && y < h; y += 256) { WICRect r = { 0, (INT)y, (INT)w, (INT)(h - y < 256 ? h - y : 256) }; ok = SUCCEEDED(IWICBitmapSource_CopyPixels(src, &r, w * 4, w * 4 * r.Height, (BYTE *)bits + (size_t)y * w * 4)); }
-        if (ok) { SelectObject(mem, bmp); u8 *p = bits; for (size_t i = 0, z = (size_t)w * h; i < z; i++, p += 4) if (p[3] != 255) { int a = 255 - p[3]; p[0] += a; p[1] += a; p[2] += a; } }        /* see-through parts become white */
-        else img_close();
-    }
-#define REL(x, T) if (x) T##_Release(x)
-    REL(t, IWICBitmapFlipRotator); REL(c, IWICFormatConverter); REL(q, IWICMetadataQueryReader); REL(fr, IWICBitmapFrameDecode); REL(d, IWICBitmapDecoder); REL(s, IWICStream); REL(k, IWICImagingFactory);
-    SecureZeroMemory(b, (size_t)n); free(b); fit = 1; refit(); return ok;
+int img_show(BoxPic *p) {                                                 /* the Black Box's helper has already decoded it */
+    img_close(); if (!p->px) return 0;
+    BITMAPINFO bi = { .bmiHeader = { sizeof bi.bmiHeader, (LONG)p->w, -(LONG)p->h, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } }; HDC sc = GetDC(NULL);
+    bmp = CreateDIBSection(sc, &bi, DIB_RGB_COLORS, &bits, NULL, 0); mem = CreateCompatibleDC(sc); ReleaseDC(NULL, sc); if (!bmp || !mem) { img_close(); return 0; }
+    iw = (int)p->w; ih = (int)p->h; size_t z = (size_t)iw * ih; memcpy(bits, p->px, z * 4); SelectObject(mem, bmp);
+    u8 *q = bits; for (size_t i = 0; i < z; i++, q += 4) if (q[3] != 255) { int a = 255 - q[3]; for (int c = 0; c < 3; c++) q[c] = (u8)(q[c] + a > 255 ? 255 : q[c] + a); }        /* see-through parts become white */
+    fit = 1; refit(); return 1;
 }

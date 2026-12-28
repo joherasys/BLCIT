@@ -66,6 +66,12 @@
 #define IDM_SHOWDIR 425
 #define IDM_ABOUT 426
 #define IDM_FIT 427
+#define IDM_SINGLE 440
+#define IDM_COPYTO 441
+#define IDM_MERGE 442
+#define IDM_SHRINK 443
+#define IDC_PICK 444
+#define IDC_VNAME 525
 #define IDC_CREATE 430
 #define IDC_EXISTING 431
 #define IDC_UNLOCK 432
@@ -96,3 +102,7 @@
 #define IDC_LAST4 522
 #define IDC_NOTE 523
 #define IDC_NAME 524
+#define IDM_BOX 445
+#define IDM_BOXVAULT 446
+#define IDM_KEEP 447
+#define IDD_FILEPASS 507

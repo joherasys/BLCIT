@@ -18,11 +18,13 @@ static int fail(Prog *pr, const wchar_t *m) {
     return 0;
 }
 static u64 now(void) { FILETIME f; GetSystemTimeAsFileTime(&f); return (u64)f.dwHighDateTime << 32 | f.dwLowDateTime; }
+static HANDLE io_event(void) { static __thread HANDLE e; if (!e) e = CreateEventW(NULL, TRUE, FALSE, NULL); return e; }     /* one per thread; Windows frees it at exit */
 static int pread_(HANDLE h, u64 off, void *dst, size_t n) {
     u8 *b = dst;
     while (n) {
-        OVERLAPPED o = {0}; DWORD got = 0; o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32);
-        if (!ReadFile(h, b, n > (1u << 24) ? 1u << 24 : (DWORD)n, &got, &o) || !got) return 0;
+        OVERLAPPED o = {0}; DWORD got = 0; o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32); if (!(o.hEvent = io_event())) return 0;
+        if (!ReadFile(h, b, n > (1u << 24) ? 1u << 24 : (DWORD)n, NULL, &o) && GetLastError() != ERROR_IO_PENDING) return 0;
+        if (!GetOverlappedResult(h, &o, &got, TRUE) || !got) return 0;
         off += got; b += got; n -= got;
     }
     return 1;
@@ -30,8 +32,9 @@ static int pread_(HANDLE h, u64 off, void *dst, size_t n) {
 static int pwrite_(HANDLE h, u64 off, const void *src, size_t n) {
     const u8 *b = src;
     while (n) {
-        OVERLAPPED o = {0}; DWORD got = 0; o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32);
-        if (!WriteFile(h, b, n > (1u << 24) ? 1u << 24 : (DWORD)n, &got, &o) || !got) return 0;
+        OVERLAPPED o = {0}; DWORD got = 0; o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32); if (!(o.hEvent = io_event())) return 0;
+        if (!WriteFile(h, b, n > (1u << 24) ? 1u << 24 : (DWORD)n, NULL, &o) && GetLastError() != ERROR_IO_PENDING) return 0;
+        if (!GetOverlappedResult(h, &o, &got, TRUE) || !got) return 0;
         off += got; b += got; n -= got;
     }
     return 1;
@@ -40,12 +43,26 @@ static int disk_room(const wchar_t *dir, u64 need) {
     ULARGE_INTEGER a; return !GetDiskFreeSpaceExW(dir, &a, NULL, NULL) || a.QuadPart > KEEP_FREE + need;
 }
 
+/* ---------- one big file, and which parts of it are free (see box.h) ---------- */
+typedef struct { u64 off, len, tag; int clean; } Pend;                   /* given up, but an older list may still point at it */
+typedef struct { volatile LONG refs, reading; HANDLE h; CRITICAL_SECTION cs; Ext *fr; int nfr, cfr; u64 end, limit; Pend *pd; int npd, cpd; } Box;
+
 /* ---------- encrypted files ---------- */
 struct File {
     volatile LONG refs; HANDLE h; u8 key[32]; u64 base;
+    Box *bx; Ext *ext; int next; u64 room; int low, reads;  /* inside a single-file vault: where its pieces are */
     SRWLOCK lk; u64 size, sealed;     /* sealed: pieces already on disk; the rest is in tail */
     u8 *tail; Gcm g; u64 check; wchar_t dir[PATHS];         /* only while writing */
 };
+static void box_drop(Box *b);
+static int box_write(Box *b, u64 off, const void *p, size_t n);
+static int box_grow(File *f, u32 bytes);
+/* Where piece c is, and how many pieces follow each other from there. */
+static u64 piece_at(File *f, u64 c, u64 *run) {
+    if (!f->bx) { *run = ~0ull; return f->base + c * CT; }
+    for (int i = 0; i < f->next; i++) { u64 n = (f->ext[i].len + CT - 1) / CT; if (c < n) { *run = n - c; return f->ext[i].off + c * CT; } c -= n; }
+    *run = 0; return ~0ull;
+}
 struct Io { File *f; HANDLE h; Gcm g; u64 cur; u32 have; u8 *plain, *raw; SRWLOCK lk; };
 
 static void nonce_of(u64 i, u8 n[12]) { memset(n, 0, 12); memcpy(n, &i, 8); }
@@ -53,7 +70,8 @@ static void nonce_of(u64 i, u8 n[12]) { memset(n, 0, 12); memcpy(n, &i, 8); }
 File *file_ref(File *f) { InterlockedIncrement(&f->refs); return f; }
 void file_free(File *f) {
     if (!f || InterlockedDecrement(&f->refs)) return;
-    if (f->h && f->h != INVALID_HANDLE_VALUE) CloseHandle(f->h);
+    if (f->bx) { if (f->reads) InterlockedDecrement(&f->bx->reading); box_drop(f->bx); free(f->ext); }
+    else if (f->h && f->h != INVALID_HANDLE_VALUE) CloseHandle(f->h);
     if (f->tail) { wipe(f->tail, CH); free(f->tail); }
     gcm_free(&f->g); wipe(f, sizeof *f); free(f);
 }
@@ -71,7 +89,9 @@ static int seal_tail(File *f, u32 n) {                                   /* only
     u8 non[12], *t = malloc(CT); int ok = 0;
     if (!t) return 0;
     nonce_of(f->sealed, non);
-    ok = gcm_seal(&f->g, non, NULL, 0, f->tail, n, t, t + n) && pwrite_(f->h, f->base + f->sealed * CT, t, n + 16);
+    ok = gcm_seal(&f->g, non, NULL, 0, f->tail, n, t, t + n);
+    if (ok && f->bx) { u64 run, at; ok = box_grow(f, n + 16); if (ok) { at = piece_at(f, f->sealed, &run); ok = run && box_write(f->bx, at, t, n + 16); } }
+    else ok = ok && pwrite_(f->h, f->base + f->sealed * CT, t, n + 16);
     free(t); return ok;
 }
 int file_add(File *f, const void *p, size_t n) {
@@ -92,14 +112,14 @@ Io *io_open(File *f) {
     Io *o = f ? calloc(1, sizeof *o) : NULL;
     if (!o) return NULL;
     o->f = file_ref(f); o->cur = ~0ull; InitializeSRWLock(&o->lk);
-    o->h = ReOpenFile(f->h, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    if (f->bx) o->h = f->h; else o->h = ReOpenFile(f->h, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
     o->plain = malloc(CH); o->raw = malloc(CT * READ_AHEAD);
     if (o->h == INVALID_HANDLE_VALUE || !o->plain || !o->raw || !gcm_key(&o->g, f->key)) { io_close(o); return NULL; }
     return o;
 }
 void io_close(Io *o) {
     if (!o) return;
-    if (o->h && o->h != INVALID_HANDLE_VALUE) CloseHandle(o->h);
+    if (o->h && o->h != INVALID_HANDLE_VALUE && !o->f->bx) CloseHandle(o->h);
     if (o->plain) wipe(o->plain, CH);
     free(o->plain); free(o->raw); gcm_free(&o->g); file_free(o->f); free(o);
 }
@@ -112,8 +132,8 @@ static int load_piece(Io *o, u64 c) {
     ReleaseSRWLockShared(&f->lk);
     o->cur = ~0ull; if (!n) return 0;
     if (!tail) {
-        nonce_of(c, non);
-        if (!pread_(o->h, f->base + c * CT, o->raw, n + 16) || !gcm_open(&o->g, non, NULL, 0, o->raw, n, o->plain, o->raw + n)) return 0;
+        u64 run, at = piece_at(f, c, &run); nonce_of(c, non);
+        if (!run || !pread_(o->h, at, o->raw, n + 16) || !gcm_open(&o->g, non, NULL, 0, o->raw, n, o->plain, o->raw + n)) return 0;
         o->cur = c;
     }
     o->have = n; return 1;                                               /* a tail may still grow, so it is not kept */
@@ -128,7 +148,8 @@ int io_read(Io *o, u64 off, void *dst, size_t n) {
             u64 k = n / CH; if (k > READ_AHEAD) k = READ_AHEAD;
             if (c < full) {
                 if (k > full - c) k = full - c;
-                ok = pread_(o->h, f->base + c * CT, o->raw, (size_t)k * CT);
+                u64 run, from = piece_at(f, c, &run); if (k > run) k = run;
+                ok = run && pread_(o->h, from, o->raw, (size_t)k * CT);
                 for (u64 i = 0; ok && i < k; i++) { nonce_of(c + i, non); ok = gcm_open(&o->g, non, NULL, 0, o->raw + i * CT, CH, d + i * CH, o->raw + i * CT + CH); }
                 off += k * CH; d += k * CH; n -= (size_t)k * CH; continue;
             }
@@ -146,7 +167,7 @@ int io_read(Io *o, u64 off, void *dst, size_t n) {
 static int temp_dir(wchar_t *d) {
     DWORD n = GetTempPathW(MAX_PATH, d);
     if (!n || n > MAX_PATH - 60) return 0;
-    lstrcatW(d, L"BLCIT\\"); CreateDirectoryW(d, NULL); return 1;
+    lstrcatW(d, L"BLCIT2\\"); CreateDirectoryW(d, NULL); return 1;
 }
 File *temp_new(void) {
     wchar_t d[MAX_PATH], p[MAX_PATH * 2]; u8 key[32], r[8]; u64 id;
@@ -213,10 +234,12 @@ typedef struct {
 #define IMAGIC "BLCITIDX"
 #define VBOUND 40                     /* header bytes tied to every wrapped key */
 
+typedef struct { u8 fid[16], id[16]; u64 when; u8 *hist; int nh; } Tomb;    /* a file that was deleted */
 struct Vault {
     wchar_t dir[PATHS]; HANDLE lock; CRITICAL_SECTION cs; VHead head;
     u8 mk[32], otp[20], kIndex[32], kObj[32];
     Item *it; int n, cap; int repaired; u64 seq;
+    Box *bx; int ro; wchar_t room[PATHS], label[64]; u64 hseq; Ext list; Tomb *tb; int nt, ct;           /* single-file vaults only */
 };
 static u64 lastStep; static u8 lastFor[32]; static int wrong; static u64 waitUntil;             /* outlive a lock, so a code cannot be used twice */
 
@@ -235,6 +258,7 @@ const wchar_t *vault_why(int c) {
     case V_INUSE: return L"This vault is already open in another BLCIT window.";
     case V_IOERR: return L"The vault folder could not be read or written.";
     case V_NEWER: return L"This vault was made by a newer version of BLCIT.";
+    case V_LOCKED: return L"The password no longer opens this vault, because it was wrong 7 times. Your files are safe. Use your recovery key: choose \"I lost my password or phone\".";
     case V_NOMEM: return L"There is not enough free memory. Close some programs, then try again.";
     }
     return L"";
@@ -258,7 +282,14 @@ static int write_all(const wchar_t *path, const void *p, size_t n, const wchar_t
     if (!ok) DeleteFileW(t);
     return ok;
 }
+static int box_is(const wchar_t *path) {                                 /* a single-file vault, or one that is open right now */
+    DWORD a = GetFileAttributesW(path), got = 0; char m[8] = {0}; if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) { size_t n = wcslen(path); return GetLastError() == ERROR_SHARING_VIOLATION && n > 6 && !lstrcmpiW(path + n - 6, L".blcit"); }
+    ReadFile(h, m, 8, &got, NULL); CloseHandle(h); return got == 8 && !memcmp(m, "BLCITBOX", 8);
+}
 int vault_exists(const wchar_t *dir) {
+    if (box_is(dir)) return 1;
     wchar_t p[PATHS]; swprintf(p, PATHS, L"%ls\\vault.key", dir);
     if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) return 1;
     swprintf(p, PATHS, L"%ls\\vault2.key", dir); return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
@@ -269,7 +300,10 @@ static int head_load(const wchar_t *dir, VHead *h, int second) {
     u8 *b = read_all(p, &n); int ok = head_ok(b, n); if (ok) memcpy(h, b, sizeof *h);
     free(b); return ok;
 }
+static int box_head_save(Vault *v);
+static int box_commit(Vault *v);
 static int head_save(Vault *v) {                                         /* two copies: losing this file would lose everything */
+    if (v->bx) return box_head_save(v);
     wchar_t p[PATHS]; vpath(v, L"vault.key", p); int ok = write_all(p, &v->head, sizeof v->head, NULL);
     vpath(v, L"vault2.key", p); return ok && write_all(p, &v->head, sizeof v->head, NULL);
 }
@@ -348,7 +382,7 @@ static int add_item(Vault *v, const Item *x) {
     v->it[v->n] = *x; if (!(v->it[v->n].name = _wcsdup(x->name))) return 0;
     v->n++; return 1;
 }
-static void drop_item(Vault *v, int i) { free(v->it[i].name); wipe(&v->it[i], sizeof v->it[i]); v->it[i] = v->it[--v->n]; }
+static void drop_item(Vault *v, int i) { free(v->it[i].name); free(v->it[i].ext); free(v->it[i].hist); wipe(&v->it[i], sizeof v->it[i]); v->it[i] = v->it[--v->n]; }
 /* "a.txt" becomes "a (2).txt" if the name is taken by another file */
 static void unique_name(Vault *v, const wchar_t *in, const u8 *self, wchar_t *o) {
     wchar_t c[NAME_CAP]; name_clean(in, c, NAME_CAP - 16); lstrcpynW(o, c, NAME_CAP);
@@ -359,6 +393,7 @@ static void unique_name(Vault *v, const wchar_t *in, const u8 *self, wchar_t *o)
     }
 }
 static int index_save(Vault *v) {                                        /* caller holds the lock */
+    if (v->bx) return box_commit(v);
     Bytes b = {0}; u32 ver = 1, cnt = v->n; Gcm g = {0}; int ok = 0;
     v->seq++;
     badd(&b, &ver, 4); badd(&b, &cnt, 4); badd(&b, &v->seq, 8);
@@ -476,6 +511,8 @@ static Vault *vault_new(const wchar_t *dir, int *why) {
 void vault_close(Vault *v) {
     if (!v) return;
     while (v->n) drop_item(v, v->n - 1);
+    for (int i = 0; i < v->nt; i++) free(v->tb[i].hist);
+    free(v->tb); if (v->bx) box_drop(v->bx);
     free(v->it); if (v->lock) CloseHandle(v->lock);
     DeleteCriticalSection(&v->cs); wipe(v, sizeof *v); VirtualUnlock(v, sizeof *v); free(v);
 }
@@ -495,16 +532,31 @@ int vault_create(const wchar_t *dir, const char *pw, const u8 otp[20], const u8 
     if (!ok || !index_save(v) || !head_save(v)) { vault_close(v); return ok ? V_IOERR : why; }
     *out = v; return V_OK;
 }
+static int box_open(const wchar_t *path, const char *pw, const u8 *rec, const Vault *like, int ro, Vault **out);
+wchar_t vault_tries_dir[PATHS];
+static int tries_sum(const Tries *t, u8 o[32]) { Sha s; return sha_begin(&s) && sha_add(&s, t, offsetof(Tries, sha)) && sha_end(&s, o); }
+static int tries_ok(const Tries *t) { u8 s[32]; return !memcmp(t->magic, "BLCITTRY", 8) && t->count <= TRY_MAX && tries_sum(t, s) && !memcmp(s, t->sha, 32); }
+static int tries_file(const u8 vid[16], wchar_t *o) { wchar_t c[11]; vault_code10(vid, c); swprintf(o, PATHS, L"%ls\\tries-%ls.dat", vault_tries_dir, c); return vault_tries_dir[0] != 0; }
+static void tries_folder(const u8 vid[16], Tries *t) {
+    wchar_t p[PATHS]; size_t n; memset(t, 0, sizeof *t); u8 *b = tries_file(vid, p) ? read_all(p, &n) : NULL;
+    if (b && n == sizeof *t && tries_ok((Tries *)b)) *t = *(Tries *)b;
+    free(b);
+}
+static int tries_seal(Tries *t) { memcpy(t->magic, "BLCITTRY", 8); t->seq++; return tries_sum(t, t->sha); }
+static int tries_folder_put(const u8 vid[16], Tries *t) { wchar_t p[PATHS]; return !tries_file(vid, p) || (tries_seal(t) && write_all(p, t, sizeof *t, NULL)); }
 int vault_open(const wchar_t *dir, const char *pw, const u8 *rec, Vault **out) {
+    if (box_is(dir)) return box_open(dir, pw, rec, NULL, 0, out);
     int why = V_IOERR, r = V_DAMAGED; VHead h; u8 mk[32], k[32]; *out = NULL;
     if (!vault_exists(dir)) return V_NOFILE;
-    int got = 0;
+    int got = 0; Tries tr; memset(&tr, 0, sizeof tr);
     for (int i = 0; i < 2 && r != V_OK; i++) {
         VHead z; if (!head_load(dir, &z, i)) continue;
         if (z.version != 1) return V_NEWER;
         if (got && !memcmp(&z, &h, sizeof z)) continue;                  /* same content: no point trying again */
-        h = z; got = 1; r = unlock_mk(&h, pw, rec, mk);
+        h = z; got = 1; tries_folder(h.vid, &tr); if (pw && tr.count >= TRY_MAX) return V_LOCKED;
+        r = unlock_mk(&h, pw, rec, mk);
     }
+    if (pw && r == V_BADKEY) { tr.when[tr.count++] = now(); if (!tries_folder_put(h.vid, &tr)) return V_IOERR; }
     if (r != V_OK) return r;
     Vault *v = vault_new(dir, &why); if (!v) { wipe(mk, 32); return why; }
     v->head = h; memcpy(v->mk, mk, 32); wipe(mk, 32);
@@ -518,15 +570,17 @@ int vault_save(Vault *v) { EnterCriticalSection(&v->cs); int ok = index_save(v);
 void items_free(Item *it, int n) { for (int i = 0; i < n; i++) free(it[i].name); if (it) wipe(it, n * sizeof *it); free(it); }
 int vault_list(Vault *v, Item **out) {
     EnterCriticalSection(&v->cs); int n = v->n; Item *a = calloc(n + 1, sizeof *a);
-    for (int i = 0; a && i < n; i++) { a[i] = v->it[i]; wipe(a[i].key, 32); if (!(a[i].name = _wcsdup(v->it[i].name))) { items_free(a, i); a = NULL; } }
+    for (int i = 0; a && i < n; i++) { a[i] = v->it[i]; wipe(a[i].key, 32); a[i].ext = NULL; a[i].hist = NULL; if (!(a[i].name = _wcsdup(v->it[i].name))) { items_free(a, i); a = NULL; } }
     LeaveCriticalSection(&v->cs); *out = a; return a ? n : -1;
 }
 int vault_item(Vault *v, const u8 id[16], Item *out) {
     EnterCriticalSection(&v->cs); int i = find(v, id);
-    if (i >= 0) { *out = v->it[i]; wipe(out->key, 32); if (!(out->name = _wcsdup(v->it[i].name))) i = -1; }
+    if (i >= 0) { *out = v->it[i]; wipe(out->key, 32); out->ext = NULL; out->hist = NULL; if (!(out->name = _wcsdup(v->it[i].name))) i = -1; }
     LeaveCriticalSection(&v->cs); return i >= 0;
 }
+static File *box_file(Vault *v, const Item *x);
 File *vault_file(Vault *v, const u8 id[16]) {
+    if (v->bx) { EnterCriticalSection(&v->cs); int k = find(v, id); File *b = k < 0 ? NULL : box_file(v, &v->it[k]); LeaveCriticalSection(&v->cs); return b; }
     wchar_t p[PATHS]; File *f = NULL; u8 key[32]; u64 size = 0;
     EnterCriticalSection(&v->cs); int i = find(v, id); if (i >= 0) { memcpy(key, v->it[i].key, 32); size = v->it[i].size; } LeaveCriticalSection(&v->cs);
     if (i < 0) return NULL;
@@ -537,10 +591,12 @@ File *vault_file(Vault *v, const u8 id[16]) {
 int vault_rename(Vault *v, const u8 id[16], const wchar_t *name) {
     wchar_t u[NAME_CAP]; int ok = 0;
     EnterCriticalSection(&v->cs); int i = find(v, id);
-    if (i >= 0) { unique_name(v, name, id, u); wchar_t *c = _wcsdup(u), *old = v->it[i].name; if (c) { v->it[i].name = c; if (!(ok = index_save(v))) { v->it[i].name = old; free(c); } else free(old); } }
+    if (i >= 0) { unique_name(v, name, id, u); wchar_t *c = _wcsdup(u), *old = v->it[i].name; if (c) { v->it[i].name = c; v->it[i].ntime = now(); if (!(ok = index_save(v))) { v->it[i].name = old; free(c); } else free(old); } }
     LeaveCriticalSection(&v->cs); return ok;
 }
+static int box_delete(Vault *v, const u8 (*ids)[16], int n);
 int vault_delete(Vault *v, const u8 (*ids)[16], int n) {
+    if (v->bx) return box_delete(v, ids, n);
     wchar_t p[PATHS];
     EnterCriticalSection(&v->cs);
     for (int k = 0; k < n; k++) { int i = find(v, ids[k]); if (i >= 0) drop_item(v, i); }
@@ -551,7 +607,10 @@ int vault_delete(Vault *v, const u8 (*ids)[16], int n) {
 
 /* ---------- writing ---------- */
 struct Wr { Vault *v; File *f; Sha s; Item x; u8 rep[16]; int bad; wchar_t tmp[PATHS + 8]; };
+static Wr *box_wr(Vault *v);
+static void box_undo(File *f);
 Wr *wr_new(Vault *v) {
+    if (v->bx) return box_wr(v);
     Wr *w = calloc(1, sizeof *w); wchar_t p[PATHS]; u8 b[HEAD];
     if (!w) return NULL;
     w->v = v; if (!rnd(w->x.id, 16) || !rnd(w->x.key, 32) || !sha_begin(&w->s)) { free(w); return NULL; }
@@ -565,9 +624,10 @@ int wr_add(Wr *w, const void *p, size_t n) { if (!w->bad && (!sha_add(&w->s, p, 
 u64 wr_size(Wr *w) { return w->f->size; }
 void wr_drop(Wr *w) {
     if (!w) return;
-    sha_end(&w->s, NULL); file_free(w->f); if (w->tmp[0]) DeleteFileW(w->tmp);
+    sha_end(&w->s, NULL); box_undo(w->f); file_free(w->f); if (w->tmp[0]) DeleteFileW(w->tmp);
     wipe(w, sizeof *w); free(w);
 }
+static int box_wr_done(Wr *w, const wchar_t *name, u64 modified, const u8 *replace, int save, u8 id[16]);
 static int check_file(File *f, const u8 want[32]) {                      /* reads it all back through the decryption */
     Io *io = io_open(f); u8 *b = malloc(1u << 20), got[32]; Sha s; int ok = 0;
     if (io && b && sha_begin(&s)) {
@@ -579,6 +639,7 @@ static int check_file(File *f, const u8 want[32]) {                      /* read
     free(b); io_close(io); return ok;
 }
 int wr_done(Wr *w, const wchar_t *name, u64 modified, const u8 *replace, int save, u8 id[16]) {
+    if (w->v->bx) return box_wr_done(w, name, modified, replace, save, id);
     File *f = w->f; Vault *v = w->v; wchar_t u[NAME_CAP], p[PATHS]; int ok = !w->bad;
     u32 left = (u32)(f->size - f->sealed * CH);
     ok = ok && sha_end(&w->s, w->x.sha) && (!left || seal_tail(f, left));
@@ -615,7 +676,8 @@ int vault_import(Vault *v, const wchar_t *path, const wchar_t *name, Source *s, 
     if (s->h == INVALID_HANDLE_VALUE) { s->h = NULL; return fail(pr, GetLastError() == ERROR_SHARING_VIOLATION ? L"Another program is using this file." : L"Windows could not open this file."); }
     if (!GetFileInformationByHandle(s->h, &fi)) { source_close(s); return fail(pr, L"Windows could not read this file."); }
     s->size = (u64)fi.nFileSizeHigh << 32 | fi.nFileSizeLow; s->linked = fi.nNumberOfLinks > 1;
-    if (!disk_room(v->dir, s->size)) { source_close(s); return fail(pr, L"There is not enough free disk space for this file."); }
+    if (v->bx && v->bx->end + s->size + (s->size >> 11) + (1u << 20) > v->bx->limit) { source_close(s); return fail(pr, L"The vault file would pass 4 GB, the most this drive can hold. Move the vault to a drive that uses NTFS or exFAT."); }
+    if (!disk_room(v->bx ? v->room : v->dir, s->size)) { source_close(s); return fail(pr, L"There is not enough free disk space for this file."); }
     Wr *w = wr_new(v); b = malloc(1u << 20);
     if (!w || !b) fail(pr, L"The vault folder could not be written.");
     else for (ok = 1; ok && at < s->size;) {
@@ -677,12 +739,14 @@ int vault_export(Vault *v, const u8 id[16], const wchar_t *path, Prog *pr) {
 }
 
 /* ---------- second copy ---------- */
+static int box_sync(Vault *v, const wchar_t *path, Prog *pr, int *copied);
 static int copy_new(const wchar_t *from, const wchar_t *to, Prog *pr) {  /* appears under its final name only when complete */
     wchar_t t[PATHS + 8]; BOOL stop = FALSE; swprintf(t, PATHS + 8, L"%ls.new", to); (void)pr;
     if (!CopyFileExW(from, t, NULL, NULL, &stop, 0) || !MoveFileExW(t, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { DeleteFileW(t); return 0; }
     return 1;
 }
 int vault_backup(Vault *v, const wchar_t *dir, Prog *pr, int *copied) {
+    if (v->bx) return box_sync(v, dir, pr, copied);
     static const wchar_t *META[] = { L"vault.key", L"vault2.key", L"index.old", L"index.blc" };
     wchar_t p[PATHS], q[PATHS]; VHead h; Seen *s = NULL; Item *it = NULL; int n = 0, ok = 0, ns; *copied = 0;
     const wchar_t *FULL = L"The backup copy could not be written. The drive may be full or disconnected.";
@@ -715,3 +779,5 @@ int vault_backup(Vault *v, const wchar_t *dir, Prog *pr, int *copied) {
     items_free(it, n); free(s);
     return ok ? 1 : pr->cancel ? 0 : fail(pr, FULL);
 }
+
+#include "box.h"

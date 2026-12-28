@@ -2,6 +2,7 @@
 #include "resource.h"
 1 24 "../assets/app.manifest"
 1 ICON "../assets/app.ico"
+10 RCDATA "../build/kid.exe"
 1 MENU
 BEGIN
   POPUP "&File"
@@ -11,6 +12,8 @@ BEGIN
     MENUITEM SEPARATOR
     MENUITEM "&Open\tEnter", IDM_OPEN
     MENUITEM "Open as &text", IDM_OPENTXT
+    MENUITEM "Open in the Black Bo&x...", IDM_BOX
+    MENUITEM "&Keep in vault...", IDM_KEEP
     MENUITEM "&Save text\tCtrl+S", IDM_SAVE
     MENUITEM "&Back to files", IDM_BACK
     MENUITEM SEPARATOR
@@ -19,6 +22,10 @@ BEGIN
     MENUITEM "E&xtract...", IDM_UNZIP
     MENUITEM "&Rename...\tF2", IDM_RENAME
     MENUITEM "&Delete...\tDel", IDM_DELETE
+    MENUITEM SEPARATOR
+    MENUITEM "&Make a single-file copy of this vault...", IDM_SINGLE
+    MENUITEM "Save a co&py of the vault to...", IDM_COPYTO
+    MENUITEM "Mer&ge another copy of this vault...", IDM_MERGE
     MENUITEM SEPARATOR
     MENUITEM "&Lock\tCtrl+Shift+L", IDM_LOCK
     MENUITEM "E&xit", IDM_EXIT
@@ -67,7 +74,8 @@ BEGIN
     MENUITEM SEPARATOR
     MENUITEM "&Backup folder...", IDM_BACKUPDIR
     MENUITEM "Back up &now", IDM_BACKUPNOW
-    MENUITEM "Show the &vault folder", IDM_SHOWDIR
+    MENUITEM "Show the &vault in its folder", IDM_SHOWDIR
+    MENUITEM "Give &free space back...", IDM_SHRINK
     MENUITEM SEPARATOR
     MENUITEM "A&bout BLCIT", IDM_ABOUT
   END
@@ -93,6 +101,7 @@ BEGIN
   BEGIN
     MENUITEM "&Open", IDM_OPEN
     MENUITEM "Open as &text", IDM_OPENTXT
+    MENUITEM "Open in the &Black Box", IDM_BOXVAULT
     MENUITEM SEPARATOR
     MENUITEM "&Export a readable copy...", IDM_OUT
     MENUITEM "&Compress to zip...", IDM_ZIP
@@ -115,6 +124,16 @@ BEGIN
     MENUITEM "Select &all", IDM_SELALL
   END
 END
+5 MENU
+BEGIN
+  POPUP "x"
+  BEGIN
+    MENUITEM "&Open", IDM_OPEN
+    MENUITEM "Open as &text", IDM_OPENTXT
+    MENUITEM SEPARATOR
+    MENUITEM "&Keep in vault...", IDM_KEEP
+  END
+END
 1 ACCELERATORS
 BEGIN
   "N", IDM_NEWTXT, VIRTKEY, CONTROL
@@ -133,26 +152,28 @@ BEGIN
 END
 #define DLG STYLE DS_SETFONT|DS_FIXEDSYS|DS_MODALFRAME|DS_CENTER|WS_POPUP|WS_CAPTION|WS_SYSMENU
 #define PW ES_PASSWORD|ES_AUTOHSCROLL
-IDD_NEW DIALOGEX 0, 0, 300, 206
+IDD_NEW DIALOGEX 0, 0, 300, 226
 DLG
 CAPTION "Create a new vault"
 FONT 9, "Segoe UI"
 BEGIN
-  LTEXT "Choose a password. It makes the key that encrypts your files, so a long one matters.", -1, 10, 8, 280, 18
-  LTEXT "Password:", -1, 10, 33, 60, 10
-  EDITTEXT IDC_PASS1, 74, 31, 216, 13, PW
-  LTEXT "Again:", -1, 10, 51, 60, 10
-  EDITTEXT IDC_PASS2, 74, 49, 216, 13, PW
-  LTEXT "Vault folder:", -1, 10, 76, 60, 10
-  EDITTEXT IDC_DIR, 74, 74, 160, 13, ES_AUTOHSCROLL
-  PUSHBUTTON "Browse...", IDC_BROWSE, 240, 73, 50, 14
-  AUTOCHECKBOX "&Keep an encrypted backup copy (recommended)", IDC_BKON, 10, 100, 280, 11
-  LTEXT "Backup folder:", -1, 10, 117, 60, 10
-  EDITTEXT IDC_BKDIR, 74, 115, 160, 13, ES_AUTOHSCROLL
-  PUSHBUTTON "Browse...", IDC_BKBROWSE, 240, 114, 50, 14
-  LTEXT "Next you will scan a QR code with Google Authenticator, or any similar app, and get a recovery key to print.", -1, 10, 142, 280, 20
-  DEFPUSHBUTTON "Next", IDOK, 184, 184, 50, 14
-  PUSHBUTTON "Cancel", IDCANCEL, 240, 184, 50, 14
+  LTEXT "The vault is one file you can copy to other devices. Its name can be seen without the password.", -1, 10, 8, 280, 18
+  LTEXT "Vault name:", -1, 10, 33, 60, 10
+  EDITTEXT IDC_VNAME, 74, 31, 216, 13, ES_AUTOHSCROLL
+  LTEXT "Password:", -1, 10, 55, 60, 10
+  EDITTEXT IDC_PASS1, 74, 53, 216, 13, PW
+  LTEXT "Again:", -1, 10, 73, 60, 10
+  EDITTEXT IDC_PASS2, 74, 71, 216, 13, PW
+  LTEXT "Keep it in:", -1, 10, 97, 60, 10
+  EDITTEXT IDC_DIR, 74, 95, 160, 13, ES_AUTOHSCROLL
+  PUSHBUTTON "Browse...", IDC_BROWSE, 240, 94, 50, 14
+  AUTOCHECKBOX "&Keep an encrypted backup copy (recommended)", IDC_BKON, 10, 119, 280, 11
+  LTEXT "Backup folder:", -1, 10, 136, 60, 10
+  EDITTEXT IDC_BKDIR, 74, 134, 160, 13, ES_AUTOHSCROLL
+  PUSHBUTTON "Browse...", IDC_BKBROWSE, 240, 133, 50, 14
+  LTEXT "Next you will scan a QR code with Google Authenticator, or any similar app, and get a recovery key to print. Each vault has its own.", -1, 10, 161, 280, 20
+  DEFPUSHBUTTON "Next", IDOK, 184, 204, 50, 14
+  PUSHBUTTON "Cancel", IDCANCEL, 240, 204, 50, 14
 END
 IDD_QR DIALOGEX 0, 0, 260, 292
 DLG
@@ -194,6 +215,16 @@ BEGIN
   EDITTEXT IDC_CODE, 44, 43, 70, 13, ES_AUTOHSCROLL
   DEFPUSHBUTTON "OK", IDOK, 104, 68, 50, 14
   PUSHBUTTON "Cancel", IDCANCEL, 160, 68, 50, 14
+END
+IDD_FILEPASS DIALOGEX 0, 0, 260, 90
+DLG
+CAPTION "Locked file"
+FONT 9, "Segoe UI"
+BEGIN
+  LTEXT "", IDC_NOTE, 10, 8, 240, 28, SS_NOPREFIX
+  EDITTEXT IDC_OLD, 10, 42, 240, 13, PW
+  DEFPUSHBUTTON "Open", IDOK, 144, 68, 50, 14
+  PUSHBUTTON "Cancel", IDCANCEL, 200, 68, 50, 14
 END
 IDD_NAME DIALOGEX 0, 0, 260, 70
 DLG
@@ -267,7 +298,7 @@ BEGIN
   DEFPUSHBUTTON "Close", IDCANCEL, 322, 239, 50, 14
 END
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
+FILEVERSION 2,1,0,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -275,7 +306,7 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "BLCIT"
       VALUE "ProductName", "BLCIT"
-      VALUE "FileVersion", "1.0.0"
+      VALUE "FileVersion", "2.1.0"
     END
   END
   BLOCK "VarFileInfo"
