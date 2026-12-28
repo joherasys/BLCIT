@@ -313,15 +313,31 @@ Csv *csv_begin(File *f, int header, Prog *pr) { Csv *c = calloc(1, sizeof *c); (
 int csv_add_block(Csv *c, u64 off) { (void)c; (void)off; return 1; }
 void csv_finish(Csv *c, u64 size, u64 rows, int ncols) { (void)c; (void)size; (void)rows; (void)ncols; }
 void csv_close(Csv *c) { if (c) { file_free(c->file); free(c); } }
-static u32 tables(void) {
-    Prog pr = {0}; File *f = temp_new(); wchar_t n[700]; u32 res = B_OK; int sent = 0; if (!f) return B_NOMEM;
+/* Tells how far a JSON file is: finding its tables is the first 100 of 1000, and making them the rest. */
+static struct { Prog *pr; volatile LONG quit, part, parts; HANDLE t; } howfar;
+static DWORD WINAPI tell_run(void *a) {
+    u32 last = 0; (void)a;
+    while (!howfar.quit) {
+        LONG64 t = howfar.pr->total, d = howfar.pr->done; double f = t > 0 && d > 0 ? d < t ? (double)d / t : 1 : 0; LONG n = howfar.parts; u32 v = (u32)(n ? 100 + 900 * (howfar.part + f) / n : 100 * f);
+        if (v > last && v <= 1000) { last = v; say(M_PROGRESS, &v, 4, NULL, 0); }
+        for (int i = 0; i < 10 && !howfar.quit; i++) Sleep(20);
+    }
+    return 0;
+}
+static void tell_end(void) { if (!howfar.t) return; howfar.quit = 1; WaitForSingleObject(howfar.t, INFINITE); CloseHandle(howfar.t); howfar.t = NULL; }
+static u32 tables_run(Prog *made);
+static u32 tables(void) { static Prog pr; howfar.pr = &pr; if (cmd.json) howfar.t = CreateThread(NULL, 0, tell_run, NULL, 0, NULL); u32 r = tables_run(&pr); tell_end(); return r; }
+static u32 tables_run(Prog *pr) {
+    File *f = temp_new(); wchar_t n[700]; u32 res = B_OK; int sent = 0; if (!f) return B_NOMEM;
     f->src = 1; f->size = cmd.size; Json *j = NULL; Xlsx *x = NULL; int k;
-    if (cmd.json) { if (!(j = json_open(f, cmd.name, &pr))) return B_DAMAGED; k = json_count(j); if (k > 1) k--; }           /* the last one lists every value again */
-    else { if (xlsx_probe(f) != 1) return B_UNSUP; if (!(x = xlsx_open(f, &pr))) return B_DAMAGED; k = xlsx_count(x); }
+    if (cmd.json) { if (!(j = json_open(f, cmd.name, pr))) return B_DAMAGED; k = json_count(j); if (k > 1) k--; }           /* the last one lists every value again */
+    else { if (xlsx_probe(f) != 1) return B_UNSUP; if (!(x = xlsx_open(f, pr))) return B_DAMAGED; k = xlsx_count(x); }
+    pr->done = 0; howfar.parts = k < 200 ? k : 200;
     for (int i = 0; i < k && i < 200; i++) {
+        pr->done = 0; howfar.part = i;
         if (x && xlsx_hidden(x, i) && k > 1) continue;
         const wchar_t *t = j ? json_name(j, i) : xlsx_name(x, i); swprintf(n, 700, L"%.300ls.csv", t && t[0] ? t : L"Table"); for (wchar_t *c = n; *c; c++) if (*c == '/' || *c == '\\') *c = '_';
-        send_entry(n, 0, 0, (u32)i); Csv *c = j ? json_begin(j, &pr) : xlsx_begin(x, 1, &pr); int ok = c && (j ? json_load(j, i, c, &pr) : xlsx_load(x, i, c, &pr)); csv_close(c); if (!ok) { res = B_DAMAGED; break; }
+        send_entry(n, 0, 0, (u32)i); Csv *c = j ? json_begin(j, pr) : xlsx_begin(x, 1, pr); int ok = c && (j ? json_load(j, i, c, pr) : xlsx_load(x, i, c, pr)); csv_close(c); if (!ok) { res = B_DAMAGED; break; }
         send_end(); sent++;
     }
     return res == B_OK && !sent ? B_EMPTY : res;

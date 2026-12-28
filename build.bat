@@ -21,7 +21,7 @@ if not exist assets\app.ico (
 windres -Isrc src\app.rc -O coff -o build\app.o || exit /b 1
 set "OUT=BLCIT2.exe" & set "X="
 if /i "%~1"=="shots" set "OUT=build\shots.exe" & set "X=-DBLCIT_CAPTURE"
-clang %F% %X% -s -municode -mwindows src\main.c src\grid.c src\text.c src\image.c %ENGINE% build\app.o -o %OUT% %LIBS% || exit /b 1
+clang %F% %X% -s -municode -mwindows src\main.c src\grid.c src\text.c src\image.c src\strip.c %ENGINE% build\app.o -o %OUT% %LIBS% || exit /b 1
 echo Built %OUT%
 exit /b 0
 :test

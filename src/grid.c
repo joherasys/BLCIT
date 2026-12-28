@@ -30,11 +30,11 @@ typedef struct {
     SortInfo si; Totals t;
 } Job;
 
-static HWND hw, hlist, hfind, hcol, hsheet, hstat, hprog, hbtn[5];
+static HWND hw, hlist, hfind, hcol, hsheet, hstat, hstrip, hbtn[5];
 static Csv *C;
 static void *X; static int curSheet, kind;       /* the open workbook or JSON file, if any */
 static File *curFile; static wchar_t curName[600]; static int closing;
-static Job *job; static HANDLE jobThread; static Prog pr;
+static Job *job; static HANDLE jobThread; static Prog pr, chk;
 static int colsReady, clickCol = -1; static u64 clickIdx;
 static int optDelim, optQuotes = 1, optHeader = 1;
 static struct { u64 *bits; u32 *order; u64 n, base; int col, desc, nk, any; Cond k[MAXCOND]; } V = { .col = -1 };
@@ -249,7 +249,7 @@ static void widen_columns(void) {
 
 /* ---------- jobs ---------- */
 static DWORD WINAPI job_thread(void *arg) {
-    Job *j = arg;
+    Job *j = arg; vault_checks = &chk;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     switch (j->type) {
     case J_OPEN:
@@ -298,12 +298,20 @@ static int busy(void) {
     return 0;
 }
 static Job *job_new(int type) { Job *j = calloc(1, sizeof *j); if (j) { j->type = type; j->c = C; j->col = -1; } else warn(L"Out of memory."); return j; }
+static wchar_t doing[60]; static LONG64 wasDone, wasTotal; static int steps;
+static void strip_ask(wchar_t *t, int cap, Prog **p) {
+    const wchar_t *b = wcsrchr(curName, '/'); *p = chk.total > 0 && !pr.cancel ? &chk : &pr; int l = swprintf(t, cap, L"%ls %.300ls", *p == &chk ? L"Checking the saved rows of" : doing, b ? b + 1 : curName);
+    if (job && job->type == J_OPEN && C && l > 0) swprintf(t + l, cap - l, L" (%ls rows so far)", num(total_rows()));
+    if (*p == &pr) { LONG64 d = pr.done, n = pr.total; steps += d < wasDone || (wasTotal && n != wasTotal); wasDone = d; wasTotal = n; }
+    if (job && job->type == J_VIEW && steps && l > 0) swprintf(t + l, cap - l, L", step %d", steps + 1);      /* sorting goes over the rows several times */
+}
 static void job_start(Job *j, const wchar_t *msg) {
-    memset(&pr, 0, sizeof pr);
+    static const wchar_t *d[] = { L"Reading", L"Sorting", L"Searching", L"Adding up a column of", L"Saving rows of" };
+    memset(&pr, 0, sizeof pr); memset(&chk, 0, sizeof chk); wasDone = wasTotal = steps = 0; lstrcpynW(doing, j->type == J_VIEW && j->refilter && j->nk ? L"Filtering" : d[j->type], 60);
     job = j; jobThread = CreateThread(NULL, 0, job_thread, j, 0, NULL);
     if (!jobThread) { job = NULL; free(j); warn(L"Windows could not start the task."); return; }
     say(msg);
-    EnableWindow(hbtn[4], TRUE); ShowWindow(hprog, SW_SHOW); SetTimer(hw, 1, 100, NULL);
+    EnableWindow(hbtn[4], TRUE); strip_begin(hstrip); SetTimer(hw, 1, 100, NULL);
 }
 static void view_job(const Cond *k, int nk, int any, int refilter, int col, int desc) {
     Job *j = job_new(J_VIEW); if (!j) return;
@@ -408,7 +416,7 @@ static void find(int dir) {
 static void job_done(Job *j) {
     wchar_t t[900];
     WaitForSingleObject(jobThread, INFINITE); CloseHandle(jobThread); jobThread = NULL; job = NULL;
-    KillTimer(hw, 1); ShowWindow(hprog, SW_HIDE); EnableWindow(hbtn[4], FALSE);
+    KillTimer(hw, 1); strip_end(hstrip); EnableWindow(hbtn[4], FALSE);
     if (!j->ok || closing) {
         if (closing) InterlockedExchange(&pr.cancel, 1);
         if (j->type == J_VIEW) free(j->order);
@@ -684,18 +692,16 @@ static void layout(void) {
     if (parts[0] < dpi(100)) parts[0] = dpi(100);
     if (parts[1] < parts[0]) parts[1] = parts[0];
     SendMessageW(hstat, SB_SETPARTS, 3, (LPARAM)parts);
-    RECT p; SendMessageW(hstat, SB_GETRECT, 2, (LPARAM)&p);
-    MoveWindow(hprog, p.left + 2, p.top + 2, p.right - p.left - dpi(20), p.bottom - p.top - 4, TRUE);
     if (GetWindowLongW(hsheet, GWL_STYLE) & WS_VISIBLE) { MoveWindow(hsheet, x, g + dpi(1), dpi(160), dpi(400), TRUE); x += dpi(166); }
     MoveWindow(hfind, x, g + dpi(1), dpi(240), dpi(24), TRUE); x += dpi(246);
     MoveWindow(hcol, x, g + dpi(1), dpi(150), dpi(400), TRUE); x += dpi(156);
     for (int i = 0; i < 5; i++) { MoveWindow(hbtn[i], x, g, bw, h, TRUE); x += bw + dpi(6); }
-    int top = g + h + g;
-    MoveWindow(hlist, 0, top, r.right, r.bottom - top - (s.bottom - s.top), TRUE);
+    int top = g + h + g, end = r.bottom - (s.bottom - s.top); end -= strip_place(hstrip, 1, r.right, end);
+    MoveWindow(hlist, 0, top, r.right, end - top, TRUE);
 }
 void grid_font(void) {
-    HWND a[] = { hsheet, hlist, hfind, hcol, hstat, hbtn[0], hbtn[1], hbtn[2], hbtn[3], hbtn[4] };
-    for (int i = 0; i < 10; i++) SendMessageW(a[i], WM_SETFONT, (WPARAM)font, TRUE);
+    HWND a[] = { hsheet, hlist, hfind, hcol, hstat, hstrip, hbtn[0], hbtn[1], hbtn[2], hbtn[3], hbtn[4] };
+    for (int i = 0; i < 11; i++) SendMessageW(a[i], WM_SETFONT, (WPARAM)font, TRUE);
 }
 static void create_children(void) {
     static const struct { const wchar_t *t; int id; } b[5] = { { L"Find next", IDM_NEXT }, { L"Filter...", IDM_FILTER }, { L"Clear filter", IDM_CLEAR }, { L"Save rows...", IDM_EXPORT }, { L"Stop", IDM_CANCEL } };
@@ -709,8 +715,7 @@ static void create_children(void) {
     hlist = CreateWindowExW(0, WC_LISTVIEWW, L"", ch | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS, 0, 0, 0, 0, hw, (HMENU)IDC_LIST, hin, NULL);
     ListView_SetExtendedListViewStyle(hlist, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
     hstat = CreateWindowExW(0, STATUSCLASSNAMEW, L"", ch | SBARS_SIZEGRIP, 0, 0, 0, 0, hw, (HMENU)IDC_STATUS, hin, NULL);
-    hprog = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD, 0, 0, 0, 0, hstat, NULL, hin, NULL);
-    SendMessageW(hprog, PBM_SETRANGE32, 0, 1000);
+    hstrip = strip_create(hw, strip_ask);
 }
 static void cell_text(int item, int sub, wchar_t *o, int cap) {
     o[0] = 0;
@@ -787,7 +792,6 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!l || HIWORD(w) == BN_CLICKED) { if (LOWORD(w) >= IDM_EXPORT && LOWORD(w) <= IDM_DPIPE) command(LOWORD(w)); } return 0;
     case WM_CONTEXTMENU: if ((HWND)w == hlist || (HWND)w == ListView_GetHeader(hlist)) { context_menu((short)LOWORD(l), (short)HIWORD(l)); return 0; } break;
     case WM_TIMER:
-        if (pr.total > 0) SendMessageW(hprog, PBM_SETPOS, (WPARAM)(pr.done * 1000 / pr.total), 0);
         if (job && job->type == J_OPEN && C && !closing) {            /* rows appear while the file is still loading */
             if (!colsReady && csv_visible(C)) build_columns();
             if (colsReady) { V.n = total_rows(); set_count(1); }
@@ -796,7 +800,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_OPENED:
         C = (Csv *)l; if (closing) return 0;
         uih = csv_handle(C); PostMessageW(h, WM_TIMER, 1, 0); fetchThread = CreateThread(NULL, 0, fetcher, C, 0, NULL);
-        say(X ? L"Loading the table..." : L"Loading..."); return 0;
+        lstrcpyW(doing, L"Loading"); say(X ? L"Loading the table..." : L"Loading..."); return 0;
     case WM_PICK: load_sheet((int)SendMessageW(hsheet, CB_GETCURSEL, 0, 0)); return 0;
     case WM_BOOK: show_book((void *)l, (int)w); return 0;
     case WM_JOBDONE: job_done((Job *)l); return 0;

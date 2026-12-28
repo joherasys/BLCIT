@@ -269,7 +269,7 @@ static INT_PTR CALLBACK userec_proc(HWND d, UINT m, WPARAM w, LPARAM l) {
 /* ---------- the file list ---------- */
 typedef struct { u8 id[16]; wchar_t *name; const wchar_t *base; int fl; u64 size, added; int missing, icon; } Row;
 static Row *row; static int nrow, *view, nview, sortCol, sortDesc; static u64 total;
-static HWND harc, hlist, hsearch, hstat, hprog, hbtn[10], hback, hname, hlock, hkeep;
+static HWND harc, hlist, hsearch, hstat, hstrip, hbtn[10], hback, hname, hlock, hkeep;
 static HWND hPick, hOpen, hMake, hTitle, hSub, hPass, hCode, hGo, hAlt, hL1, hL2;
 static wchar_t note[600];
 static void say(const wchar_t *s) { lstrcpynW(note, s, 600); SendMessageW(hstat, SB_SETTEXTW, 0, (LPARAM)note); }
@@ -338,16 +338,16 @@ static int selected(u8 (**out)[16]) { int n = ListView_GetSelectedCount(hlist), 
 static Row *focused(void) { int i = ListView_GetNextItem(hlist, -1, LVNI_SELECTED); return i >= 0 && i < nview ? &row[view[i]] : NULL; }
 
 /* ---------- backup: a quiet thread of its own, run after every change ---------- */
-static HANDLE bkThread; static Prog bpr; static CRITICAL_SECTION bkLock; static int bkAgain; static wchar_t bkErr[400];
+static HANDLE bkThread; static Prog bpr, bchk; static CRITICAL_SECTION bkLock; static int bkAgain; static wchar_t bkErr[400];
 static void vault_path_in(const wchar_t *dir, wchar_t *o) { wchar_t c[11]; vault_code_of(vlt, c); vault_filename(dir, vault_label(vlt), c, o); }
 static int backup_now(Prog *p) { int n; wchar_t f[P]; if (!backupDir[0]) return 1; if (vault_is_file(vlt)) vault_path_in(backupDir, f); else lstrcpynW(f, backupDir, P); EnterCriticalSection(&bkLock); int ok = vault_backup(vlt, f, p, &n); LeaveCriticalSection(&bkLock); return ok; }
 static void bk_text(const wchar_t *s) { SendMessageW(hstat, SB_SETTEXTW, 2, (LPARAM)s); }
-static DWORD WINAPI bk_run(void *a) { (void)a; SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); int ok = backup_now(&bpr); PostMessageW(hmain, WM_BKDONE, ok, 0); return 0; }
+static DWORD WINAPI bk_run(void *a) { (void)a; vault_checks = &bchk; SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); int ok = backup_now(&bpr); PostMessageW(hmain, WM_BKDONE, ok, 0); return 0; }
 static void bk_start(void) {
     if (!vlt) return;
     if (!backupDir[0]) { bk_text(L"No backup"); return; }
     if (bkThread) { bkAgain = 1; return; }
-    memset(&bpr, 0, sizeof bpr); bkAgain = 0; bkThread = CreateThread(NULL, 0, bk_run, NULL, 0, NULL); if (bkThread) bk_text(L"Backing up...");
+    memset(&bpr, 0, sizeof bpr); memset(&bchk, 0, sizeof bchk); bkAgain = 0; bkThread = CreateThread(NULL, 0, bk_run, NULL, 0, NULL); if (bkThread) bk_text(L"Backing up...");
 }
 static void bk_done(int ok) {
     if (!bkThread) return;
@@ -368,23 +368,25 @@ typedef struct {
     File *f; Peek *in_, *sub; int item, asText, when;                    /* looking inside a compressed file: in_ is not owned */
     int bb, csv, img, stage; BoxPic pic; BoxHow how; char pass[900]; int *pick, npick; File *keep; wchar_t first[600];        /* bb: open it in the Black Box, all the way down */
 } VJob;
-static VJob *vj; static HANDLE vjThread; static Prog vpr;
+static VJob *vj; static HANDLE vjThread; static Prog vpr, vchk, step;          /* step: for the parts of adding files that vpr does not count */
 static void vj_free(VJob *j) { for (int i = 0; i < j->nin; i++) { free(j->in[i].path); free(j->in[i].name); } for (int i = 0; i < j->nd; i++) free(j->dirs[i]); file_free(j->f); file_free(j->keep); peek_free(j->sub); if (j->pic.px) { SecureZeroMemory(j->pic.px, (size_t)j->pic.w * j->pic.h * 4); VirtualFree(j->pic.px, 0, MEM_RELEASE); } free(j->pick); free(j->in); free(j->dirs); free(j->ids); wipe(j, sizeof *j); free(j); }
 static void note_line(VJob *j, const wchar_t *name, const wchar_t *why) { size_t l = wcslen(j->report); if (l < 2400) swprintf(j->report + l, 3000 - l, L"%.200ls: %ls\n", name, why); else if (l < 2900 && !wcsstr(j->report + l - 10, L"...")) lstrcatW(j->report, L"..."); }
 
 static void import_run(VJob *j) {
     enum { BATCH = 64 }; Source *s = calloc(BATCH, sizeof *s); int *who = malloc(BATCH * sizeof *who), i = 0; if (!s || !who) { free(s); free(who); vpr.failed = 1; lstrcpyW(vpr.err, L"Out of memory."); return; }
     while (i < j->nin && !vpr.cancel) {
-        int k = 0; u64 sum = 0;
+        int k = 0; u64 sum = 0; j->stage = 0;
         while (i < j->nin && k < BATCH && sum < (1ull << 30) && !vpr.cancel) {                    /* encrypt and check a group, keeping the originals locked */
             Prog one = {0}; volatile LONG64 before = vpr.done; In1 *a = &j->in[i]; (void)before; one.cancel = 0;
             vpr.failed = 0; vpr.err[0] = 0; if (vault_import(vlt, a->path, a->name, &s[k], &vpr)) { who[k++] = i; sum += a->size; j->done++; } else if (!vpr.cancel) { j->failed++; note_line(j, a->name, vpr.err); }
             i++;
         }
         vpr.failed = 0; vpr.err[0] = 0;
-        int safe = k && vault_save(vlt); if (k && !safe) { vpr.failed = 1; lstrcpyW(vpr.err, L"The vault's list could not be saved. The disk may be full. No originals were touched."); }
-        if (safe && j->scramble && backupDir[0]) { Prog b = {0}; if (!backup_now(&b)) { safe = 0; j->bkFail = 1; } }        /* nothing is ruined until both copies exist */
+        memset(&step, 0, sizeof step); j->stage = 1; int safe = k && vault_save(vlt); if (k && !safe) { vpr.failed = 1; lstrcpyW(vpr.err, L"The vault's list could not be saved. The disk may be full. No originals were touched."); }
+        if (safe && j->scramble && backupDir[0]) { j->stage = 2; if (!backup_now(&step)) { safe = 0; j->bkFail = 1; } }        /* nothing is ruined until both copies exist */
+        if (safe && j->scramble) { memset(&step, 0, sizeof step); step.total = k + 1; j->stage = 3; }
         for (int q = 0; q < k; q++) {
+            InterlockedExchange64(&step.done, q);
             if (!j->scramble || !safe) { source_close(&s[q]); j->kept++; continue; }
             int r = source_scramble(&s[q]); if (r == ORIG_GONE) j->gone++;
             else { j->kept++; note_line(j, j->in[who[q]].name, r == ORIG_LINKED ? L"original kept, because it has a second name (hard link)" : r == ORIG_LOCKED ? L"original kept, because it is read-only or in use" : L"the original could not be fully removed. Check it yourself"); }
@@ -434,7 +436,7 @@ static void peek_run(VJob *j) {
     while (j->f && !j->asText && archive_kind(j->name)) {
         j->stage = 2; inner = 1; Peek *k = peek_with(j->f, j->name, &j->how, &vpr); if (!k) { file_free(j->f); j->f = NULL; break; }
         if (!peek_single(k)) { j->sub = k; break; }
-        File *g = peek_read(k, 0, &vpr); lstrcpynW(j->name, peek_item(k, 0)->name, 600); peek_free(k); file_free(j->f); j->f = g;
+        j->stage = 4; File *g = peek_read(k, 0, &vpr); lstrcpynW(j->name, peek_item(k, 0)->name, 600); peek_free(k); file_free(j->f); j->f = g;
     }
     int k = j->asText || j->sub || !j->f ? 0 : kind_of(j->name); if (j->f) j->stage = 3;
     if (k == K_IMG) { j->img = bb_picture(j->f, &j->pic, &vpr); j->ok = j->img; return; }
@@ -462,7 +464,7 @@ static void keep_run(VJob *j) {
     SecureZeroMemory(b, 1u << 20); free(b); j->ok = !j->done || vault_save(vlt); if (!j->ok) { vpr.failed = 1; lstrcpyW(vpr.err, L"The vault's list could not be saved. The disk may be full."); }
 }
 static DWORD WINAPI vj_run(void *a) {
-    VJob *j = a; SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); u8 id[16];
+    VJob *j = a; vault_checks = &vchk; SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); u8 id[16];
     if (j->type == VJ_IN) import_run(j); else if (j->type == VJ_OUT) export_run(j);
     else if (j->type == VJ_ZIP) j->ok = zip_make(vlt, (const u8 (*)[16])j->ids, j->n, j->name, &vpr, id); else if (j->type == VJ_UNZIP) { j->how.ask = bomb_ask; j->how.pass = j->pass[0] ? j->pass : NULL; j->ok = archive_unpack(vlt, j->ids[0], &j->how, &vpr, &j->count); } else if (j->type == VJ_KEEP) keep_run(j);
     else if (j->type == VJ_PEEK) peek_run(j);
@@ -477,14 +479,31 @@ static void merge_ask(VJob *j);
 static void single_done(VJob *j);
 static void peek_done(VJob *j);
 static int pass_again(VJob *j);
+static wchar_t vjText[100];
+static void strip_ask(wchar_t *t, int cap, Prog **p) {                   /* reads only what the running job leaves alone */
+    *p = &vpr; if (!vj) return; int chk = vchk.total > 0 && !vpr.cancel; if (chk) *p = &vchk;
+    if (vj->type == VJ_IN) {
+        static const wchar_t *d[] = { NULL, L"Saving the vault's list", L"Updating the backup", L"Scrambling and deleting the originals" }; int i = vj->done + vj->failed;
+        if (vj->stage) { if (!chk) *p = step.total || vj->stage != 2 || !bkThread ? &step : bchk.total > 0 ? &bchk : &bpr;      /* it first waits for a backup that is already running */ swprintf(t, cap, L"%ls%ls", *p == &vchk || *p == &bchk ? L"Checking the backup" : d[vj->stage], vpr.cancel ? L", then stopping" : L""); return; }
+        if (i >= vj->nin) i = vj->nin - 1;
+        if (i < 0) { lstrcpynW(t, vjText, cap); return; }
+        const wchar_t *n = vj->in[i].name, *b = wcsrchr(n, '/'); swprintf(t, cap, L"%ls %.300ls (file %ls of %ls)", chk ? L"Checking" : L"Adding", b ? b + 1 : n, commas(i + 1), commas(vj->nin)); return;
+    }
+    if (vj->type == VJ_PEEK) {
+        static const wchar_t *d[] = { L"Opening", L"Reading", L"Unpacking", L"Preparing", L"Copying out" }; const wchar_t *n = vj->first[0] ? vj->first : vj->path[0] ? PathFindFileNameW(vj->path) : vj->name, *b = wcsrchr(n, '/');
+        if (vj->stage == 2 && !vpr.done) { lstrcpynW(t, L"Starting the Black Box (the first time can take a while)", cap); return; }
+        swprintf(t, cap, L"%ls %.300ls", d[vj->stage], b ? b + 1 : n); return;
+    }
+    lstrcpynW(t, chk ? L"Checking what was written" : vjText, cap);
+}
 static void vj_start(VJob *j, const wchar_t *msg) {
     if (j->type >= VJ_LOOK) bk_stop();                                   /* these wait for the backup thread, so stop it; it starts again afterwards */
-    memset(&vpr, 0, sizeof vpr); InterlockedExchange64(&vpr.total, j->bytes + 1); vj = j; vjThread = CreateThread(NULL, 0, vj_run, j, 0, NULL);
+    memset(&vpr, 0, sizeof vpr); memset(&vchk, 0, sizeof vchk); InterlockedExchange64(&vpr.total, j->bytes + 1); vj = j; vjThread = CreateThread(NULL, 0, vj_run, j, 0, NULL);
     if (!vjThread) { vj = NULL; vj_free(j); warn(NULL, L"Windows could not start the task."); return; }
-    say(msg); ShowWindow(hprog, SW_SHOW); buttons();
+    lstrcpynW(vjText, msg, 100); say(msg); strip_begin(hstrip); buttons();
 }
 static void vj_done(VJob *j) {
-    wchar_t t[4000]; WaitForSingleObject(vjThread, INFINITE); CloseHandle(vjThread); vjThread = NULL; vj = NULL; ShowWindow(hprog, SW_HIDE); int stop = vpr.cancel; if (j->type != VJ_PEEK) app_changed(); buttons();
+    wchar_t t[4000]; WaitForSingleObject(vjThread, INFINITE); CloseHandle(vjThread); vjThread = NULL; vj = NULL; strip_end(hstrip); int stop = vpr.cancel; if (j->type != VJ_PEEK) app_changed(); buttons();
     if (wantLock) { vj_free(j); return; }
     if (j->type == VJ_PEEK) { if (stop) { say(L"Stopped."); vj_free(j); } else peek_done(j); return; }
     if (j->type == VJ_IN) {
@@ -675,7 +694,7 @@ static void do_keep(void) {                                              /* the 
 
 /* ---------- moving between screens ---------- */
 static void layout(void) {
-    RECT r, s; GetClientRect(hmain, &r); int g = dpi(8), h = dpi(28), x = g, w;
+    RECT r, s; GetClientRect(hmain, &r); int g = dpi(8), h = dpi(28), x = g, w, end = r.bottom; if (state != S_FILES && state != S_ARC) strip_place(hstrip, 0, 0, 0);
     if (state <= S_LOCKED) {
         int cx = r.right / 2, y = r.bottom / 2 - dpi(190), bw = dpi(300); if (y < dpi(10)) y = dpi(10);
         MoveWindow(hTitle, cx - dpi(200), y, dpi(400), dpi(52), TRUE); y += dpi(56); MoveWindow(hSub, cx - dpi(260), y, dpi(520), dpi(44), TRUE); y += dpi(state == S_LOCKED ? 52 : 56);
@@ -690,15 +709,15 @@ static void layout(void) {
     MoveWindow(hlock, r.right - g - dpi(70), g, dpi(70), h, TRUE);
     if (state == S_FILES || state == S_ARC) {
         SendMessageW(hstat, WM_SIZE, 0, 0); GetWindowRect(hstat, &s); int pt[3] = { r.right - dpi(430), r.right - dpi(230), -1 }; SendMessageW(hstat, SB_SETPARTS, 3, (LPARAM)pt);
-        RECT p; SendMessageW(hstat, SB_GETRECT, 0, (LPARAM)&p); MoveWindow(hprog, p.right - dpi(200), p.top + 2, dpi(190), p.bottom - p.top - 4, TRUE);
+        end -= s.bottom - s.top; end -= strip_place(hstrip, 1, r.right, end);
     }
     if (state == S_FILES) {
         static const int bw[10] = { 76, 98, 54, 64, 76, 64, 66, 60, 52, 78 }; for (int i = 0; i < 10; i++) { w = dpi(bw[i]); MoveWindow(hbtn[i], x, g, w, h, TRUE); x += w + dpi(5); }
         w = r.right - g - dpi(78) - x; if (w > dpi(260)) w = dpi(260); MoveWindow(hsearch, r.right - g - dpi(78) - w, g + dpi(2), w, dpi(24), TRUE);
-        MoveWindow(hlist, 0, h + 2 * g, r.right, r.bottom - h - 2 * g - (s.bottom - s.top), TRUE);
+        MoveWindow(hlist, 0, h + 2 * g, r.right, end - h - 2 * g, TRUE);
     } else {
         MoveWindow(hback, g, g, dpi(90), h, TRUE); MoveWindow(hname, g + dpi(102), g + dpi(5), r.right - dpi(state == S_ARC ? 310 : 200) - g * 2, h - dpi(5), TRUE); MoveWindow(hkeep, r.right - g - dpi(180), g, dpi(104), h, TRUE);
-        if (state == S_ARC) MoveWindow(harc, 0, h + 2 * g, r.right, r.bottom - h - 2 * g - (s.bottom - s.top), TRUE);
+        if (state == S_ARC) MoveWindow(harc, 0, h + 2 * g, r.right, end - h - 2 * g, TRUE);
         else MoveWindow(state == S_GRID ? hgrid : state == S_TEXT ? htext : himg, 0, h + 2 * g, r.right, r.bottom - h - 2 * g, TRUE);
     }
 }
@@ -1011,7 +1030,7 @@ static void do_backupdir(void) {
 /* ---------- main window ---------- */
 static void fonts(void) {
     HFONT a = font, b = big, c = title; font = CreateFontW(-dpi(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); big = CreateFontW(-dpi(15), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); title = CreateFontW(-dpi(36), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    HWND s[] = { hlist, hsearch, hstat, hback, hlock, hL1, hL2, hname, harc }; for (int i = 0; i < 9; i++) SendMessageW(s[i], WM_SETFONT, (WPARAM)font, TRUE);
+    HWND s[] = { hlist, hsearch, hstat, hback, hlock, hL1, hL2, hname, harc, hstrip }; for (int i = 0; i < 10; i++) if (s[i]) SendMessageW(s[i], WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageW(hkeep, WM_SETFONT, (WPARAM)font, TRUE); for (int i = 0; i < 10; i++) SendMessageW(hbtn[i], WM_SETFONT, (WPARAM)font, TRUE);
     HWND l[] = { hSub, hPass, hCode, hGo, hAlt, hPick, hOpen, hMake }; for (int i = 0; i < 8; i++) SendMessageW(l[i], WM_SETFONT, (WPARAM)big, TRUE);
     SendMessageW(hTitle, WM_SETFONT, (WPARAM)title, TRUE); if (hgrid) { grid_font(); text_font(); } if (a) DeleteObject(a);
@@ -1035,7 +1054,7 @@ static void create_all(void) {
     static const struct { const wchar_t *t; int w, f; } ac[4] = { { L"Name", 380, LVCFMT_LEFT }, { L"Type", 130, LVCFMT_LEFT }, { L"Size", 100, LVCFMT_RIGHT }, { L"Modified", 150, LVCFMT_LEFT } };
     for (int i = 0; i < 4; i++) { LVCOLUMNW c = { .mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT, .fmt = ac[i].f, .cx = dpi(ac[i].w), .pszText = (wchar_t *)ac[i].t }; SendMessageW(harc, LVM_INSERTCOLUMNW, i, (LPARAM)&c); }
     for (int i = 0; i < 5; i++) { LVCOLUMNW c = { .mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT, .fmt = col[i].f, .cx = dpi(col[i].w), .pszText = (wchar_t *)col[i].t }; SendMessageW(hlist, LVM_INSERTCOLUMNW, i, (LPARAM)&c); }
-    hstat = child(STATUSCLASSNAMEW, L"", SBARS_SIZEGRIP, 0, 0); hprog = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD, 0, 0, 0, 0, hstat, NULL, hin, NULL); SendMessageW(hprog, PBM_SETRANGE32, 0, 1000);
+    hstat = child(STATUSCLASSNAMEW, L"", SBARS_SIZEGRIP, 0, 0); hstrip = strip_create(hmain, strip_ask);
     fonts(); hgrid = grid_create(hmain); htext = text_create(hmain); himg = img_create(hmain);
 }
 static void cell(NMLVDISPINFOW *d) {
@@ -1115,7 +1134,6 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DROPFILES: if (state > S_FILES && !leave_view()) { DragFinish((HDROP)w); return 0; } do_drop((HDROP)w); return 0;
     case WM_TIMER:
         if (state == S_LOCKED && waitTo) { if (waitTo <= GetTickCount64()) waitTo = 0; tries_text(); }
-        if (vj && vpr.total > 0) SendMessageW(hprog, PBM_SETPOS, (WPARAM)(vpr.done * 1000 / vpr.total), 0);
         { static LONG64 was; static VJob *of; int box = vj && (vj->type == VJ_PEEK || vj->type == VJ_UNZIP || vj->type == VJ_KEEP), moved = vj != of || vpr.done != was; of = vj; was = vpr.done;      /* a file that makes the box hang must not keep the vault open */
           if ((vj && (!box || moved)) || (state == S_GRID && grid_busy())) lastInput = GetTickCount64(); }
         if (vlt && !wantLock && GetTickCount64() - lastInput > (u64)idleMs) lock_soon(); else if (wantLock) EnumThreadWindows(GetCurrentThreadId(), close_dialog, 0);

@@ -36,6 +36,7 @@ The app is not code-signed, so Windows may show a warning the first time you run
 | Compressing | Makes `.zip`. Extracts all the types above. Everything stays in the vault |
 | Other files | Kept safe. Export them to open them |
 | Exporting | Makes a readable copy outside the vault, after a fresh code |
+| Progress | Adding files, unpacking, opening big tables, filtering, sorting, searching, totals and saving rows show how far they are, about how long is left, and a **Stop** button |
 | Several vaults | Each has its own password, authenticator entry and recovery key |
 | Backup | Keeps a second complete vault file in a folder you choose, such as OneDrive, and copies only what changed |
 | Locking | After 5 minutes without use, when Windows locks or sleeps, and when you close the app. Unsaved text is saved first |
@@ -123,7 +124,7 @@ You need [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases). `build.b
 - `src/blackbox.c`: starts the Black Box's helper and checks what it says
 - `src/kid.c`, `src/gz.c`: the helper itself. It is packed inside `BLCIT2.exe`
 - `src/core.c`, `src/json.c`, `src/xlsx.c`, `src/grid.c`: tables
-- `src/text.c`, `src/image.c`, `src/main.c`: the window
+- `src/text.c`, `src/image.c`, `src/strip.c`, `src/main.c`: the window (`strip.c` is the progress bar)
 - `tests/`: engine tests, a helper that lies (`liar.c`) and one that tries to break out (`escape.c`)
 
 MIT licence.

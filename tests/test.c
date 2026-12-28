@@ -377,8 +377,12 @@ static void t_blackbox(void) {
     /* stopping, a helper that is missing, and one that lies */
     memset(&p, 0, sizeof p); p.cancel = 1; h.pass = NULL; OK(!bb_open(NULL, at(L"mixed.bin"), L"mixed.bin", &h, &p) && h.code == B_STOP);
     wchar_t was[1100]; wcscpy(was, bb_exe); wcscpy(bb_exe, at(L"nothing.exe")); OK(!bx(L"mixed.bin", NULL, &h, &p) && h.code == B_START); wcscpy(bb_exe, was); wcscpy(wcsrchr(bb_exe, '\\') + 1, L"liar.exe");
-    if (there(bb_exe)) for (int i = 0; i < 12; i++) { char t[8]; h.maxOut = i == 10 ? 50u << 20 : 0; sprintf(t, "%d", i); a = bx(L"mixed.bin", t, &h, &p); if (a || (h.code != B_CRASH && h.code != B_LIMIT)) printf("  lie %d gave code %u\n", i, h.code); OK(!a); peek_free(a); }
+    if (there(bb_exe)) for (int i = 0; i < 13; i++) { char t[8]; h.maxOut = i == 10 ? 50u << 20 : 0; sprintf(t, "%d", i); a = bx(L"mixed.bin", t, &h, &p); if (a || (h.code != B_CRASH && h.code != B_LIMIT)) printf("  lie %d gave code %u\n", i, h.code); OK(!a); peek_free(a); }
     else puts("  liar.exe is missing"), bad++;
+    for (int i = 0; i < 7; i++) {                                        /* 6: honest, but Excel files have no such message */
+        wchar_t t[20]; swprintf(t, 20, L"%d.json", i == 6 ? 0 : i); f = temp_new(); file_add(f, "[1]", 3); memset(&p, 0, sizeof p); g = bb_table(f, t, i != 6, &many, &p);
+        OK(!many && (i ? !g && p.failed : g && file_size(g) == 4 && p.done == 1000 && p.total == 1001)); peek_free(many); file_free(g); file_free(f);
+    }
     h.maxOut = 0; wcscpy(bb_exe, was); a = bx(L"text.bin", NULL, &h, &p); OK(a != NULL); peek_free(a); free(big);
 }
 /* a helper that has been taken over tries to reach files, programs, the network, the registry and BLCIT itself */

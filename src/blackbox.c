@@ -95,7 +95,7 @@ static int from_read(From *s, u64 off, u8 *p, u32 n) {
 static int get(Box *b, void *p, u32 n) { u8 *d = p; while (n) { DWORD k; if (!ReadFile(b->out, d, n, &k, NULL) || !k) return 0; d += k; n -= k; } return 1; }
 static int put(Box *b, const void *p, u32 n) { DWORD k; return WriteFile(b->in, p, n, &k, NULL) && k == n; }
 static u32 talk(Box *b, Cmd *c, From *s, Sink *k, Prog *pr, Done *d) {
-    u8 *m = malloc(READ_MAX + 8); u32 res = B_CRASH; int open = 0, fresh = 0; u64 reach = 0; Msg h; c->size = s->size; memset(d, 0, sizeof *d); if (!m) return B_NOMEM;
+    u8 *m = malloc(READ_MAX + 8); u32 res = B_CRASH; int open = 0, fresh = 0; u32 told = 0; u64 reach = 0; int js = c->op == DO_TABLES && c->json; Msg h; c->size = s->size; memset(d, 0, sizeof *d); if (!m) return B_NOMEM;
     if (!b->proc) { if (!bb_start(b, pr)) { free(m); return B_START; } fresh = 1; }
 again:
     if (!put(b, c, sizeof *c)) { bb_stop(b); if (!fresh && !pr->cancel && bb_start(b, pr)) { fresh = 1; goto again; } goto out; }
@@ -104,7 +104,9 @@ again:
         if (h.type == M_READ && h.len == sizeof(AskRead)) {
             AskRead *a = (AskRead *)m; u64 off = a->off; u32 n = a->n; if (off > s->size || s->size - off < n || n > READ_MAX) break;
             u32 ok = (u32)from_read(s, off, m + 4, n); memcpy(m, &ok, 4); if (!put(b, m, ok ? n + 4 : 4)) break;
-            if (off + n > reach) { InterlockedExchangeAdd64(&pr->done, off + n - reach); reach = off + n; }
+            if (off + n > reach) { if (!js) InterlockedExchangeAdd64(&pr->done, off + n - reach); reach = off + n; if (js && !told) { InterlockedExchange64(&pr->total, 1001); InterlockedExchange64(&pr->done, (LONG64)(250.0 * reach / s->size)); } }      /* JSON: a quarter for reading it, the rest as the helper says */
+        } else if (h.type == M_PROGRESS && js && h.len == 4) {        /* at most 1000 of these, so a helper that hangs cannot look busy for ever */
+            u32 v; memcpy(&v, m, 4); if (v <= told || v > 1000) break; told = v; InterlockedExchange64(&pr->total, 1001); InterlockedExchange64(&pr->done, 250 + v * 3 / 4);
         } else if (h.type == M_ENTRY && !open && k->entry && h.len >= sizeof(Entry) && h.len <= sizeof(Entry) + 2400) {
             Entry e; wchar_t n[1210]; u32 l = (h.len - (u32)sizeof e) / 2; memcpy(&e, m, sizeof e); memcpy(n, m + sizeof e, l * 2); n[l] = 0; open = 1; if (!k->entry(k->ctx, &e, n)) { res = k->stop; break; }
         } else if (h.type == M_PICTURE && !open && k->pic && h.len == sizeof(Pic)) { open = 1; if (!k->pic(k->ctx, (Pic *)m)) { res = k->stop; break; } }

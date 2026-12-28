@@ -9,7 +9,7 @@ typedef struct { u32 op, nested; u64 size; u32 index, json; wchar_t name[600]; c
 typedef struct { u32 type, len; } Msg;                       /* then len bytes */
 #define MSG_MAX  (256u << 10)
 #define READ_MAX (512u << 10)
-enum { M_READ = 'R', M_ENTRY = 'E', M_DATA = 'D', M_END = 'F', M_PICTURE = 'P', M_DONE = 'Z' };
+enum { M_READ = 'R', M_ENTRY = 'E', M_DATA = 'D', M_END = 'F', M_PICTURE = 'P', M_PROGRESS = 'G', M_DONE = 'Z' };      /* M_PROGRESS: a u32 from 1 to 1000 that only ever grows, while a JSON file becomes tables */
 typedef struct { u64 off; u32 n, zero; } AskRead;            /* the answer: a u32 (1 = ok), then n bytes */
 typedef struct { u64 size, mtime; u32 index, zero; } Entry;  /* then the name. size: a hint only */
 typedef struct { u32 w, h; } Pic;                            /* then rows of 32-bit pixels as M_DATA */

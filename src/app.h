@@ -33,4 +33,10 @@ HWND img_create(HWND parent);                              /* image.c: pictures 
 int  img_show(BoxPic *p);
 void img_close(void);
 void img_command(int id);
+
+typedef void (*StripAsk)(wchar_t *text, int cap, Prog **p); /* strip.c: the progress strip. It asks what to show, ten times a second */
+HWND strip_create(HWND parent, StripAsk ask);
+void strip_begin(HWND h);
+void strip_end(HWND h);
+int  strip_place(HWND h, int show, int width, int y);
 #endif

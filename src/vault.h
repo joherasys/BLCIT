@@ -53,6 +53,7 @@ int  wr_add(Wr *w, const void *p, size_t n);
 u64  wr_size(Wr *w);
 int  wr_done(Wr *w, const wchar_t *name, u64 modified, const u8 *replace, int save, u8 id[16]);  /* checks what was written; frees w */
 void wr_drop(Wr *w);
+extern __thread Prog *vault_checks;    /* if set: how far this thread is in reading a big new file back. total is 0 when it is not doing that */
 
 /* ---------- in and out ---------- */
 enum { ORIG_KEPT, ORIG_GONE, ORIG_LINKED, ORIG_LOCKED, ORIG_FAILED };

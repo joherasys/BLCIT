@@ -628,13 +628,16 @@ void wr_drop(Wr *w) {
     wipe(w, sizeof *w); free(w);
 }
 static int box_wr_done(Wr *w, const wchar_t *name, u64 modified, const u8 *replace, int save, u8 id[16]);
+__thread Prog *vault_checks;
 static int check_file(File *f, const u8 want[32]) {                      /* reads it all back through the decryption */
+    Prog *pr = f->size >= (32u << 20) ? vault_checks : NULL; if (pr) { InterlockedExchange64(&pr->done, 0); InterlockedExchange64(&pr->total, (LONG64)f->size); }
     Io *io = io_open(f); u8 *b = malloc(1u << 20), got[32]; Sha s; int ok = 0;
     if (io && b && sha_begin(&s)) {
         u64 at = 0, n = f->size; ok = 1;
-        while (ok && at < n) { size_t k = n - at < (1u << 20) ? (size_t)(n - at) : 1u << 20; ok = io_read(io, at, b, k) && sha_add(&s, b, k); at += k; }
+        while (ok && at < n) { size_t k = n - at < (1u << 20) ? (size_t)(n - at) : 1u << 20; ok = io_read(io, at, b, k) && sha_add(&s, b, k); at += k; if (pr) InterlockedExchange64(&pr->done, (LONG64)at); }
         ok = sha_end(&s, got) && ok && !memcmp(got, want, 32);
     }
+    if (pr) InterlockedExchange64(&pr->total, 0);
     if (b) wipe(b, 1u << 20);
     free(b); io_close(io); return ok;
 }
