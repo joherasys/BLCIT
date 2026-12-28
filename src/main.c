@@ -1095,7 +1095,7 @@ static void command(int id) {
     case IDM_BOX: do_box(); return; case IDM_KEEP: do_keep(); return;
     case IDM_SINGLE: do_single(); return; case IDM_COPYTO: do_copyto(); return; case IDM_MERGE: do_merge(); return; case IDM_SHRINK: do_shrink(); return;
     case IDM_BACKUPNOW: if (backupDir[0]) bk_start(); else do_backupdir(); return;
-    case IDM_ABOUT: MessageBoxW(hmain, L"BLCIT 2.1.0\n\nAn encrypted vault with table, text, picture and zip tools inside, and a Black Box for files you do not trust. AES-256-GCM, with keys made by scrypt.\n\nMIT licence. github.com/joherasys/BLCIT", L"About BLCIT", MB_OK); return;
+    case IDM_ABOUT: MessageBoxW(hmain, L"BLCIT 2.2.0\n\nAn encrypted vault with table, text, picture and zip tools inside, and a Black Box for files you do not trust. AES-256-GCM, with keys made by scrypt.\n\nMIT licence. github.com/joherasys/BLCIT", L"About BLCIT", MB_OK); return;
     }
     if (state == S_GRID) { if (id >= IDM_EXPORT && id <= IDM_DPIPE) { if (id == IDM_CANCEL && !grid_busy()) go_back(); else grid_command(id); } return; }
     if (state == S_TEXT) { if (id == IDM_CANCEL) go_back(); else text_command(id); return; }

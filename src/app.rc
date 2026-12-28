@@ -298,7 +298,7 @@ BEGIN
   DEFPUSHBUTTON "Close", IDCANCEL, 322, 239, 50, 14
 END
 1 VERSIONINFO
-FILEVERSION 2,1,0,0
+FILEVERSION 2,2,0,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -306,7 +306,7 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "BLCIT"
       VALUE "ProductName", "BLCIT"
-      VALUE "FileVersion", "2.1.0"
+      VALUE "FileVersion", "2.2.0"
     END
   END
   BLOCK "VarFileInfo"
