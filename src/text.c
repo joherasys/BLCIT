@@ -117,7 +117,7 @@ int text_open(File *f, const u8 fid[16], int readonly) {
     SendMessageW(ed, EM_SETREADONLY, ro, 0); EnableWindow(hbtn[0], !ro); SendMessageW(ed, EM_SETSEL, 0, 0); status(ro ? L"" : L"Ctrl+S saves into the vault"); return 1;
 }
 int text_dirty(void) { return open_ && !ro && SendMessageW(ed, EM_GETMODIFY, 0, 0); }
-int text_save(void) {
+static int save(int quiet) {
     GETTEXTLENGTHEX g = { GTL_NUMCHARS | GTL_PRECISE | GTL_USECRLF, 1200 }; LRESULT cap = SendMessageW(ed, EM_GETTEXTLENGTHEX, (WPARAM)&g, 0); wchar_t *w = calloc((size_t)cap + 2, 2); int ok = 0; if (!open_ || ro || !w) { free(w); return 0; }
     GETTEXTEX t = { (DWORD)(cap + 1) * 2, GT_USECRLF, 1200, NULL, NULL }; int n = (int)SendMessageW(ed, EM_GETTEXTEX, (WPARAM)&t, (LPARAM)w), e = enc;
     if (unix_) { int k = 0; for (int i = 0; i < n; i++) if (w[i] != '\r' || w[i + 1] != '\n') w[k++] = w[i]; n = k; }
@@ -132,10 +132,38 @@ int text_save(void) {
     if (b) SecureZeroMemory(b, bn);
     SecureZeroMemory(w, (size_t)cap * 2); free(b); free(w);
     if (ok) { enc = e; SendMessageW(ed, EM_SETMODIFY, FALSE, 0); status(L"Saved, encrypted, in the vault"); app_changed(); }
-    else { status(L"Not saved"); MessageBoxW(hmain, L"The text could not be saved. The disk may be full.\n\nIt is still here in the window.", L"BLCIT", MB_OK | MB_ICONWARNING); }
+    else { status(L"Not saved"); if (!quiet) MessageBoxW(hmain, L"The text could not be saved. The disk may be full.\n\nIt is still here in the window.", L"BLCIT", MB_OK | MB_ICONWARNING); }
     return ok;
 }
+int text_save(void) { return save(0); }
 void text_close(void) { set_text(L""); SetWindowTextW(hfind, L""); open_ = 0; SecureZeroMemory(id, 16); status(L""); }
+/* Text that could not be saved when the vault locked. Only the same vault can open it again. */
+typedef struct Kept { struct Kept *next; u8 *b; size_t n; } Kept; static Kept *kept;
+typedef struct { u8 id[16]; int enc, unix_; wchar_t name[600]; } KeptHead;                 /* then the text */
+void text_lock(void) {
+    wchar_t name[600]; GetWindowTextW(hmain, name, 600); wchar_t *z = wcsstr(name, L" - BLCIT"); if (z) *z = 0;
+    if (text_dirty() && !save(1)) {
+        GETTEXTLENGTHEX g = { GTL_NUMCHARS | GTL_PRECISE | GTL_USECRLF, 1200 }; size_t cap = (size_t)SendMessageW(ed, EM_GETTEXTLENGTHEX, (WPARAM)&g, 0) + 1, n = sizeof(KeptHead) + cap * 2; u8 *b = calloc(n, 1); Kept *k = calloc(1, sizeof *k);
+        if (b && k) {
+            KeptHead *h = (KeptHead *)b; memcpy(h->id, id, 16); h->enc = enc; h->unix_ = unix_; lstrcpynW(h->name, name, 600);
+            GETTEXTEX t = { (DWORD)cap * 2, GT_USECRLF, 1200, NULL, NULL }; SendMessageW(ed, EM_GETTEXTEX, (WPARAM)&t, (LPARAM)(b + sizeof *h));
+            if ((k->b = vault_seal(vlt, b, n, &k->n))) { k->next = kept; kept = k; k = NULL; }
+        }
+        if (b) SecureZeroMemory(b, n);
+        free(b); free(k);
+    }
+    text_close();
+}
+int text_kept(void) { return kept != NULL; }
+int text_restore(wchar_t *name, int cap) {
+    for (Kept **p = &kept; *p; p = &(*p)->next) {
+        Kept *k = *p; size_t n; u8 *b = vault_unseal(vlt, k->b, k->n, &n); if (!b) continue;
+        KeptHead *h = (KeptHead *)b; memcpy(id, h->id, 16); enc = h->enc; unix_ = h->unix_; ro = 0; open_ = 1; lstrcpynW(name, h->name, cap);
+        set_text((wchar_t *)(b + sizeof *h)); SendMessageW(ed, EM_SETREADONLY, 0, 0); EnableWindow(hbtn[0], TRUE); SendMessageW(ed, EM_SETMODIFY, TRUE, 0); status(L"Not saved yet");
+        *p = k->next; free(k->b); free(k); SecureZeroMemory(b, n); free(b); return 1;
+    }
+    return 0;
+}
 void text_command(int c) {
     HWND fo = GetFocus();
     switch (c) {

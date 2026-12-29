@@ -11,9 +11,9 @@
 #define HIST 200                      /* older versions remembered for each file */
 #define UP4K(n) (((n) + 4095) & ~4095ull)
 
-void (*vault_tap)(int, u64, const void *, size_t); u64 vault_limit;
+void (*vault_tap)(int, u64, const void *, size_t); u64 vault_limit; int vault_fail;
 
-static int box_write(Box *b, u64 off, const void *p, size_t n) { if (vault_tap) vault_tap(0, off, p, n); return pwrite_(b->h, off, p, n); }
+static int box_write(Box *b, u64 off, const void *p, size_t n) { if (vault_tap) vault_tap(0, off, p, n); if (vault_fail) return 0; return pwrite_(b->h, off, p, n); }
 static int box_flush(Box *b) { if (vault_tap) vault_tap(1, 0, NULL, 0); return FlushFileBuffers(b->h); }
 static void box_drop(Box *b) {
     if (!b || InterlockedDecrement(&b->refs)) return;
@@ -131,6 +131,11 @@ static int open_box(Vault *v, const char *magic, u8 *o, size_t on) {     /* in p
     u8 aad[24]; Gcm g; if (on < 36 || memcmp(o, magic, 8) || !gcm_key(&g, v->kIndex)) return 0;
     memcpy(aad, magic, 8); memcpy(aad + 8, v->head.vid, 16); int ok = gcm_open(&g, o + 8, aad, 24, o + 20, on - 36, o + 20, o + on - 16); gcm_free(&g); return ok;
 }
+u8 *vault_seal(Vault *v, const void *p, size_t n, size_t *on) { return seal_box(v, "BLCITMEM", p, n, on); }
+u8 *vault_unseal(Vault *v, const u8 *p, size_t n, size_t *on) {
+    u8 *o = n >= 36 ? malloc(n) : NULL; if (!o) return NULL; memcpy(o, p, n); if (!open_box(v, "BLCITMEM", o, n)) { wipe(o, n); free(o); return NULL; }
+    *on = n - 36; memmove(o, o + 20, n - 36); wipe(o + n - 36, 36); return o;
+}
 static int box_record(Vault *v, Item *x, int low) {                      /* the file's own copy of its list entry; it knows its own size first */
     Bytes b = {0}; size_t on; put_item(&b, x); size_t n = b.n; u32 len = (u32)n + 40; bfree(&b); if (!n) return 0;
     if (!box_alloc(v->bx, len, len, low, &x->rec)) { x->rec.len = 0; return 0; }
@@ -151,9 +156,10 @@ static int box_commit(Vault *v) {                                        /* the 
     if (!box_write(v->bx, BROOT + (seq & 1) * 4096, page, 4096) || !box_flush(v->bx)) { box_pend(v->bx, e, seq, 1); return 0; }      /* the next save writes the same root again */
     box_pend(v->bx, v->list, seq, 1); v->list = e; v->seq = seq; box_settle(v); return 1;
 }
-static int box_tidy(Vault *v) {                                          /* saves twice, so neither list has the old keys; then moves the lists themselves off the end of the file */
-    int ok = box_commit(v) && box_commit(v); for (int i = 0; ok && i < 2 && !v->bx->reading && vault_slack(v) > (1u << 20); i++) ok = box_commit(v); return ok;
+static int box_tidy2(Vault *v) {                                         /* the second half of box_tidy */
+    int ok = box_commit(v); for (int i = 0; ok && i < 2 && !v->bx->reading && vault_slack(v) > (1u << 20); i++) ok = box_commit(v); return ok;
 }
+static int box_tidy(Vault *v) { return box_commit(v) && box_tidy2(v); }  /* saves twice, so neither list has the old keys; then moves the lists themselves off the end of the file */
 typedef struct { Item *it; int n; Tomb *tb; int nt; u64 seq; Ext at; } Listing;
 static void listing_free(Listing *l) { for (int i = 0; i < l->n; i++) { free(l->it[i].name); item_clear(&l->it[i]); } for (int i = 0; i < l->nt; i++) free(l->tb[i].hist); free(l->it); free(l->tb); memset(l, 0, sizeof *l); }
 static int box_root(Vault *v, int slot, u64 end, Listing *l) {           /* 1 = this root and its list are whole */
@@ -348,11 +354,15 @@ static int box_wr_done(Wr *w, const wchar_t *name, u64 modified, const u8 *repla
     if (ok && id) memcpy(id, x.id, 16);
     wipe(&x, sizeof x); wr_drop(w); return ok;
 }
-static int box_delete(Vault *v, const u8 (*ids)[16], int n) {
-    EnterCriticalSection(&v->cs); int any = 0;
-    for (int k = 0; k < n; k++) { int i = find(v, ids[k]); if (i < 0) continue; Item *x = &v->it[i]; tomb_put(v, x->fid, x->id, now(), x->hist, x->nh); pend_item(v, x); drop_item(v, i); any = 1; }
-    int ok = !any || box_tidy(v);
-    LeaveCriticalSection(&v->cs); return ok;
+static int box_delete(Vault *v, const u8 (*ids)[16], int n, int force) {
+    Item *was = calloc((size_t)n + 1, sizeof *was); int nw = 0, ok = 1; if (!was) return 0; EnterCriticalSection(&v->cs);
+    for (int k = 0; k < n; k++) { int i = find(v, ids[k]); if (i < 0) continue; Item *x = &v->it[i]; tomb_put(v, x->fid, x->id, now(), x->hist, x->nh); was[nw++] = *x; v->it[i] = v->it[--v->n]; }     /* set aside until the save has worked */
+    if (nw) {
+        u64 q = v->seq; ok = box_commit(v);
+        if (ok || force) { u64 s = v->seq; v->seq = q; for (int k = 0; k < nw; k++) { pend_item(v, &was[k]); item_free(&was[k]); } v->seq = s; if (ok) box_tidy2(v); }
+        else for (int k = 0; k < nw; k++) { int t = find_tomb(v, was[k].fid); if (t >= 0) tomb_drop(v, t); v->it[v->n++] = was[k]; }     /* not saved: they are still in the vault */
+    }
+    LeaveCriticalSection(&v->cs); wipe(was, (size_t)nw * sizeof *was); free(was); return ok;
 }
 
 /* ---------- copying between vaults that share a key ---------- */
@@ -421,16 +431,16 @@ static int box_sync(Vault *v, const wchar_t *path, Prog *pr, int *copied) {
         int m = find(d, a[i].id); if (pr->cancel) { ok = 0; break; }
         if (m < 0) {
             Item o; EnterCriticalSection(&v->cs); int here = find(v, a[i].id); if (here >= 0) { InterlockedIncrement(&v->bx->reading); } LeaveCriticalSection(&v->cs);
-            if (here < 0) continue;                                      /* deleted or edited meanwhile; the next run picks that up */
+            if (here < 0) continue;                                      /* deleted or edited meanwhile; the copy keeps the version it has, and the next run picks that up */
             ok = box_copy(d, v, &a[i], 0, &o, pr); InterlockedDecrement(&v->bx->reading); if (!ok) break;
             int k = find_fid(d, o.fid); if (k >= 0) { pend_item(d, &d->it[k]); drop_item(d, k); }
             o.name = a[i].name; if (!add_item(d, &o)) { give_item(d, &o); item_clear(&o); ok = fail(pr, L"Out of memory."); break; }
             ++*copied; if ((since += o.size) > (1ull << 30)) { since = 0; ok = box_commit(d); }            /* so a stopped copy can carry on later */
-        } else { wchar_t *c = _wcsdup(a[i].name); if (c) { free(d->it[m].name); d->it[m].name = c; } d->it[m].ntime = a[i].ntime; d->it[m].alive = a[i].alive; hist_add(&d->it[m].hist, &d->it[m].nh, a[i].hist, a[i].nh, 8); }
+        } else { memcpy(d->it[m].fid, a[i].fid, 16); wchar_t *c = _wcsdup(a[i].name); if (c) { free(d->it[m].name); d->it[m].name = c; } d->it[m].ntime = a[i].ntime; d->it[m].alive = a[i].alive; hist_add(&d->it[m].hist, &d->it[m].nh, a[i].hist, a[i].nh, 8); }
     }
     if (ok) {
-        for (int i = d->n; i-- > 0;) { int k; for (k = 0; k < n && memcmp(a[k].id, d->it[i].id, 16); k++) {} if (k == n) { pend_item(d, &d->it[i]); drop_item(d, i); } }
-        EnterCriticalSection(&v->cs); for (int i = 0; i < v->nt; i++) tomb_put(d, v->tb[i].fid, v->tb[i].id, v->tb[i].when, v->tb[i].hist, v->tb[i].nh);
+        for (int i = d->n; i-- > 0;) { int k; for (k = 0; k < n && memcmp(a[k].id, d->it[i].id, 16) && memcmp(a[k].fid, d->it[i].fid, 16); k++) {} if (k == n) { pend_item(d, &d->it[i]); drop_item(d, i); } }
+        EnterCriticalSection(&v->cs); for (int i = 0; i < v->nt; i++) if (find_fid(d, v->tb[i].fid) < 0) tomb_put(d, v->tb[i].fid, v->tb[i].id, v->tb[i].when, v->tb[i].hist, v->tb[i].nh);
         for (int i = d->nt; i-- > 0;) if (find_tomb(v, d->tb[i].fid) < 0) tomb_drop(d, i);
         int same = !memcmp(&d->head, &v->head, sizeof v->head) && !lstrcmpW(d->label, v->label); d->head = v->head; lstrcpynW(d->label, v->label, 64); LeaveCriticalSection(&v->cs);
         ok = (same || box_head_save(d)) && box_tidy(d); if (!ok) fail(pr, L"Writing the copy failed. The drive may be full or disconnected.");

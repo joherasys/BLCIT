@@ -403,6 +403,30 @@ static void t_damage(int part) {
     }
     printf("  %d damaged files tried, %d still gave something\n", tried, opened);
 }
+/* ---------- bugs fixed in 2.2.1 ---------- */
+static u8 fxId[16]; static Vault *fxV; static int fxArmed, fxOk;
+static void fx_tap(int op, u64 off, const void *p, size_t n) { (void)off; (void)p; if (fxArmed && !op && n > 65000) { fxArmed = 0; fxOk = edit(fxV, fxId, "third"); } }      /* saves a file while a backup is busy with another one */
+static void t_fixes(void) {
+    wchar_t in[400], o[600]; for (int i = 0; i < 250; i++) in[i] = 'a'; wcscpy(in + 250, L".tx:t?"); name_clean(in, o, 600); OK(!wcspbrk(o, L"<>:\"|?*") && !wcscmp(o + wcslen(o) - 6, L".tx_t_"));
+    u8 vid[16] = {0}, big[16], id[2][16], a[20]; Prog pr = {0}; int cp; u8 *b = calloc(1, 3000000); fxV = mk(L"fx.blcit", vid); if (!fxV) return;
+    OK(put_item(fxV, L"big", "s", 1, big) && put_item(fxV, L"twice.txt", "first", 5, fxId) && vault_backup(fxV, at(L"bk\\fx.blcit"), &pr, &cp));
+    Wr *w = wr_new(fxV); OK(w && wr_add(w, b, 3000000) && wr_done(w, L"big", 0, big, 1, big)); OK(edit(fxV, fxId, "second"));
+    fxArmed = 1; vault_tap = fx_tap; OK(vault_backup(fxV, at(L"bk\\fx.blcit"), &pr, &cp)); vault_tap = NULL; OK(!fxArmed && fxOk);
+    Vault *k = re(L"bk\\fx.blcit"); OK(count(k) == 2 && has(k, L"twice.txt", "first")); vault_close(k);          /* an older version, but never no version */
+    OK(vault_backup(fxV, at(L"bk\\fx.blcit"), &pr, &cp)); k = re(L"bk\\fx.blcit"); OK(count(k) == 2 && has(k, L"twice.txt", "third")); vault_close(k);
+    /* a delete that cannot be saved changes nothing, now or later */
+    memcpy(id[0], big, 16); memcpy(id[1], fxId, 16); vault_fail = 1; OK(!vault_delete(fxV, (const u8 (*)[16])id, 2)); vault_fail = 0; OK(count(fxV) == 2 && has(fxV, L"twice.txt", "third") && same(fxV, big, b, 3000000));
+    OK(put_item(fxV, L"after", b, 2000000, a)); vault_close(fxV); fxV = re(L"fx.blcit"); OK(count(fxV) == 3 && has(fxV, L"twice.txt", "third") && same(fxV, big, b, 3000000));
+    OK(vault_delete(fxV, (const u8 (*)[16])id, 2) && count(fxV) == 1); vault_close(fxV); fxV = re(L"fx.blcit"); OK(count(fxV) == 1 && same(fxV, a, b, 2000000));
+    /* text kept while locked opens only with the same vault */
+    size_t n, m; u8 *s = vault_seal(fxV, "secret text", 11, &n), *t; OK(s && n > 11); vault_close(fxV); fxV = re(L"fx.blcit"); t = vault_unseal(fxV, s, n, &m); OK(t && m == 11 && !memcmp(t, "secret text", 11)); free(t);
+    u8 vid2[16] = {0}; k = mk(L"fx2.blcit", vid2); OK(!vault_unseal(k, s, n, &m)); vault_close(k); s[n - 1] ^= 1; OK(!vault_unseal(fxV, s, n, &m)); free(s); vault_close(fxV);
+    /* the same delete in a folder vault */
+    rnd(a, 20); OK(vault_create(at(L"fxdir"), PW, a, a, &fxV) == V_OK); OK(put_item(fxV, L"one", "1", 1, id[0]) && put_item(fxV, L"two", "2", 1, id[1]));
+    HANDLE h[4]; int nh = 0; WIN32_FIND_DATAW d; HANDLE q = FindFirstFileW(at(L"fxdir\\index*"), &d); if (q != INVALID_HANDLE_VALUE) { do { swprintf(o, 600, L"fxdir\\%ls", d.cFileName); h[nh] = CreateFileW(at(o), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL); if (h[nh] != INVALID_HANDLE_VALUE) nh++; } while (nh < 4 && FindNextFileW(q, &d)); FindClose(q); }
+    OK(nh > 0); OK(!vault_delete(fxV, (const u8 (*)[16])id, 2) && count(fxV) == 2); while (nh) CloseHandle(h[--nh]);
+    OK(has(fxV, L"one", "1") && has(fxV, L"two", "2")); vault_close(fxV); fxV = re(L"fxdir"); OK(count(fxV) == 2 && has(fxV, L"one", "1")); OK(vault_delete(fxV, (const u8 (*)[16])id, 1) && count(fxV) == 1); vault_close(fxV); free(b);
+}
 int wmain(int ac, wchar_t **av) {
     GetModuleFileNameW(NULL, bb_exe, 1000); wcscpy(wcsrchr(bb_exe, '\\') + 1, L"kid.exe");
     setvbuf(stdout, NULL, _IONBF, 0); crypto_init(); lstrcpynW(root, ac > 1 ? av[1] : L".", 600);
@@ -420,6 +444,7 @@ int wmain(int ac, wchar_t **av) {
     if (PART(L"vault")) t_vault();
     if (PART(L"deflate")) t_deflate();
     if (PART(L"box")) t_box();
+    if (PART(L"fixes")) t_fixes();
     if (PART(L"merge")) t_merge();
     if (PART(L"convert")) t_convert();
     if (PART(L"limit")) t_limit();

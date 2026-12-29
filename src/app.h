@@ -26,6 +26,9 @@ int  text_open(File *f, const u8 id[16], int readonly);    /* 0 = this is not te
 int  text_save(void);
 int  text_dirty(void);
 void text_close(void);
+void text_lock(void);                                      /* saves without asking and closes. What cannot be saved is kept in memory, sealed with the vault's key */
+int  text_kept(void);                                      /* 1 = text_lock kept something that is still not saved */
+int  text_restore(wchar_t *name, int cap);                 /* 1 = text kept by text_lock is back in the editor, still unsaved */
 void text_command(int id);
 int  text_key(MSG *m);
 

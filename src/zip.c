@@ -373,7 +373,7 @@ int archive_unpack(Vault *v, const u8 id[16], BoxHow *how, Prog *pr, int *count)
     File *f = vault_file(v, id); int ok = f && bb_extract(f, it.name, into, how, pr, ex_entry, ex_data, ex_end, &x) > 0; file_free(f); free(it.name);
     if (ok && !vault_save(v)) { ok = 0; how->code = B_FULL; }
     if (x.w) wr_drop(x.w);
-    if (!ok) { if (x.n) vault_delete(v, (const u8 (*)[16])x.id, x.n); if (!pr->cancel) fail(pr, bb_why(how->code)); } else *count = x.n;
+    if (!ok) { if (x.n) vault_undo(v, (const u8 (*)[16])x.id, x.n); if (!pr->cancel) fail(pr, bb_why(how->code)); } else *count = x.n;
     free(x.id); return ok;
 }
 int archive_extract(Vault *v, const u8 id[16], Prog *pr, int *count) { BoxHow how = {0}; return archive_unpack(v, id, &how, pr, count); }

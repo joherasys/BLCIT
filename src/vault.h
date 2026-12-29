@@ -43,7 +43,10 @@ void items_free(Item *it, int n);
 int  vault_item(Vault *v, const u8 id[16], Item *out);     /* free out->name */
 File *vault_file(Vault *v, const u8 id[16]);
 int  vault_rename(Vault *v, const u8 id[16], const wchar_t *name);
-int  vault_delete(Vault *v, const u8 (*ids)[16], int n);
+int  vault_delete(Vault *v, const u8 (*ids)[16], int n);  /* all of them, or on failure none */
+int  vault_undo(Vault *v, const u8 (*ids)[16], int n);    /* takes back files that were just added, even if the list cannot be saved */
+u8  *vault_seal(Vault *v, const void *p, size_t n, size_t *on);        /* for keeping something in memory while the vault is locked. free it */
+u8  *vault_unseal(Vault *v, const u8 *p, size_t n, size_t *on);        /* NULL = sealed by another vault. wipe and free it */
 int  vault_save(Vault *v);
 void name_clean(const wchar_t *in, wchar_t *out, int cap); /* makes any name safe to export */
 
@@ -83,6 +86,7 @@ typedef struct { int added, updated, both, renamed, delThere, delHere; } Merge; 
 int  vault_merge(Vault *v, const wchar_t *path, int apply, int alsoDelete, Merge *m, Prog *pr);
 u64  vault_slack(Vault *v);                                /* bytes that shrinking could give back */
 int  vault_shrink(Vault *v, Prog *pr);
+extern int vault_fail;                                    /* tests only: every write to a single-file vault fails, like a full disk */
 extern u64 vault_limit;                                   /* tests only: pretend the drive cannot hold bigger files */
 extern void (*vault_tap)(int op, u64 off, const void *p, size_t n);        /* tests only: sees every write (0), flush (1) and cut (2) */
 #endif

@@ -609,7 +609,8 @@ static void do_sort(int col, int desc) {
 static void do_export(void) {
     wchar_t p[600];
     if (!C || busy()) return;
-    lstrcpynW(p, curName, 560); wchar_t *cut = wcsrchr(p, L'.'); lstrcpyW(cut ? cut : p + lstrlenW(p), kind == G_LINES ? L" rows.txt" : L" rows.csv");
+    lstrcpynW(p, curName, 560); wchar_t *cut = wcsrchr(p, L'.'), *dir = wcsrchr(p, L'/'); if (cut && dir && cut < dir) cut = NULL;      /* a dot in a folder's name */
+    lstrcpyW(cut ? cut : p + lstrlenW(p), kind == G_LINES ? L" rows.txt" : L" rows.csv");
     if (!app_ask_name(L"Save rows to the vault", L"The rows you see now are saved as a new encrypted file:", p, 600)) return;
     Job *j = job_new(J_EXPORT); if (!j) return;
     if (!(j->w = wr_new(vlt))) { free(j); warn(L"The vault folder could not be written."); return; }
@@ -713,7 +714,7 @@ static void create_children(void) {
     for (int i = 0; i < 5; i++) hbtn[i] = CreateWindowExW(0, L"BUTTON", b[i].t, ch | WS_TABSTOP, 0, 0, 0, 0, hw, (HMENU)(INT_PTR)b[i].id, hin, NULL);
     EnableWindow(hbtn[4], FALSE);
     hlist = CreateWindowExW(0, WC_LISTVIEWW, L"", ch | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS, 0, 0, 0, 0, hw, (HMENU)IDC_LIST, hin, NULL);
-    ListView_SetExtendedListViewStyle(hlist, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+    ListView_SetExtendedListViewStyle(hlist, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT);
     hstat = CreateWindowExW(0, STATUSCLASSNAMEW, L"", ch | SBARS_SIZEGRIP, 0, 0, 0, 0, hw, (HMENU)IDC_STATUS, hin, NULL);
     hstrip = strip_create(hw, strip_ask);
 }
@@ -736,7 +737,9 @@ static LRESULT draw_row(NMLVCUSTOMDRAW *d) {
     HDC dc = d->nmcd.hdc; RECT rc; wchar_t t[260];
     if (d->nmcd.dwDrawStage == CDDS_PREPAINT) {
         HWND h = ListView_GetHeader(hlist); POINT o = { 0, 0 }; int n = Header_GetItemCount(h);
-        MapWindowPoints(h, hlist, &o, 1); GetClientRect(hlist, &area); nv = 0;
+        /* where the rows are, not where the header is: while scrolling sideways the header moves later than the rows */
+        if (ListView_GetItemRect(hlist, ListView_GetTopIndex(hlist), &rc, LVIR_BOUNDS)) o.x = rc.left;
+        GetClientRect(hlist, &area); nv = 0;
         for (int i = 0; i < n && nv < 256; i++) {
             Header_GetItemRect(h, i, &rc);
             if (rc.left + o.x >= area.right) break;
@@ -760,6 +763,9 @@ static LRESULT draw_row(NMLVCUSTOMDRAW *d) {
         if (t[0]) DrawTextW(dc, t, -1, &c, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
     SelectObject(dc, old);
+    /* the grid belongs to the row: lines drawn by the list itself vanish when a row is redrawn, for example under the mouse */
+    HBRUSH line = GetSysColorBrush(COLOR_BTNFACE); RECT g = { 0, rc.bottom - 1, all.right, rc.bottom }; FillRect(dc, &g, line);
+    for (int i = 0; i < nv; i++) { RECT v = { vis[i].r - 1, rc.top, vis[i].r, rc.bottom }; FillRect(dc, &v, line); }
     if ((st & LVIS_FOCUSED) && act && !sel) DrawFocusRect(dc, &all);
     return CDRF_SKIPDEFAULT;
 }

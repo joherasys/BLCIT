@@ -205,7 +205,7 @@ void name_clean(const wchar_t *in, wchar_t *out, int cap) {
         if (z - a == 2 && a[1] == ':') continue;                         /* a drive letter */
         if (z - a > 200) {                                               /* keep the extension */
             const wchar_t *dot = z; while (dot > a && *dot != '.') dot--;
-            if (dot > a && z - dot < 20) { if (n + 220 >= cap) break; if (n) out[n++] = '/'; for (int i = 0; i < 180; i++) out[n++] = a[i] < 32 || wcschr(L"<>:\"|?*", a[i]) ? '_' : a[i]; while (dot < z) out[n++] = *dot++; continue; }
+            if (dot > a && z - dot < 20) { if (n + 220 >= cap) break; if (n) out[n++] = '/'; for (int i = 0; i < 180; i++) out[n++] = a[i] < 32 || wcschr(L"<>:\"|?*", a[i]) ? '_' : a[i]; for (; dot < z; dot++) out[n++] = *dot < 32 || wcschr(L"<>:\"|?*", *dot) ? '_' : *dot; continue; }
             z = a + 200;
         }
         if (n + (z - a) + 3 >= cap) break;
@@ -594,16 +594,21 @@ int vault_rename(Vault *v, const u8 id[16], const wchar_t *name) {
     if (i >= 0) { unique_name(v, name, id, u); wchar_t *c = _wcsdup(u), *old = v->it[i].name; if (c) { v->it[i].name = c; v->it[i].ntime = now(); if (!(ok = index_save(v))) { v->it[i].name = old; free(c); } else free(old); } }
     LeaveCriticalSection(&v->cs); return ok;
 }
-static int box_delete(Vault *v, const u8 (*ids)[16], int n);
-int vault_delete(Vault *v, const u8 (*ids)[16], int n) {
-    if (v->bx) return box_delete(v, ids, n);
-    wchar_t p[PATHS];
+static int box_delete(Vault *v, const u8 (*ids)[16], int n, int force);
+static void item_free(Item *x) { free(x->name); free(x->ext); free(x->hist); wipe(x, sizeof *x); }
+static int delete_(Vault *v, const u8 (*ids)[16], int n, int force) {    /* force: they go from the list in memory even if it cannot be saved */
+    if (v->bx) return box_delete(v, ids, n, force);
+    wchar_t p[PATHS]; Item *was = calloc((size_t)n + 1, sizeof *was); int nw = 0; if (!was) return 0;
     EnterCriticalSection(&v->cs);
-    for (int k = 0; k < n; k++) { int i = find(v, ids[k]); if (i >= 0) drop_item(v, i); }
+    for (int k = 0; k < n; k++) { int i = find(v, ids[k]); if (i >= 0) { was[nw++] = v->it[i]; v->it[i] = v->it[--v->n]; } }
     int ok = index_save(v);                                              /* the list first: a crash can only bring a file back */
+    for (int k = 0; k < nw; k++) { if (ok || force) item_free(&was[k]); else v->it[v->n++] = was[k]; }     /* not saved: they are still in the vault */
+    wipe(was, (size_t)nw * sizeof *was); free(was);
     for (int k = 0; ok && k < n; k++) { opath(v->dir, ids[k], p); DeleteFileW(p); }
     LeaveCriticalSection(&v->cs); return ok;
 }
+int vault_delete(Vault *v, const u8 (*ids)[16], int n) { return delete_(v, ids, n, 0); }
+int vault_undo(Vault *v, const u8 (*ids)[16], int n) { return delete_(v, ids, n, 1); }
 
 /* ---------- writing ---------- */
 struct Wr { Vault *v; File *f; Sha s; Item x; u8 rep[16]; int bad; wchar_t tmp[PATHS + 8]; };

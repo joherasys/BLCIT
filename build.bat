@@ -33,7 +33,7 @@ if exist build\t rmdir /s /q build\t
 python -I tests\make.py build\t || (echo The tests need Python 3 & exit /b 1)
 set "BAD="
 rem two groups, so that the slow parts do not starve the others
-call :group basics vault view tables archives box limit escape blackbox torn0 torn1 torn2 torn3 torn4
+call :group basics fixes vault view tables archives box limit escape blackbox torn0 torn1 torn2 torn3 torn4
 call :group deflate merge convert tries hurt1 hurt2 crash1 crash2 crash3 crash4
 if defined BAD (echo SOME TESTS FAILED & exit /b 1)
 python -I tests\make.py build\t check || exit /b 1

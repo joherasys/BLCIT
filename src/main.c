@@ -355,7 +355,7 @@ static void bk_done(int ok) {
     lstrcpynW(bkErr, ok ? L"" : bpr.err, 400); bk_text(ok ? L"Backup is up to date" : L"Backup failed (click)"); if (ok) list_load();
     if (bkAgain) bk_start();
 }
-static void bk_stop(void) { if (bkThread) { InterlockedExchange(&bpr.cancel, 1); WaitForSingleObject(bkThread, INFINITE); CloseHandle(bkThread); bkThread = NULL; } bkAgain = 0; }
+static void bk_stop(void) { if (bkThread) { InterlockedExchange(&bpr.cancel, 1); WaitForSingleObject(bkThread, INFINITE); CloseHandle(bkThread); bkThread = NULL; } MSG q; while (PeekMessageW(&q, hmain, WM_BKDONE, WM_BKDONE, PM_REMOVE)) {} bkAgain = 0; }      /* its message must not be taken for the next backup's */
 void app_changed(void) { list_load(); bk_start(); }
 
 /* ---------- jobs on the vault ---------- */
@@ -728,8 +728,9 @@ static void buttons(void) {
 /* Wrong passwords: the third in a row and later ones cost a growing wait, and after the seventh only the recovery key works. */
 static Tries tries; static u64 waitTo; static wchar_t mergeNext[P];      /* mergeNext: a copy to merge as soon as the vault is unlocked */
 static u64 now_ft(void) { FILETIME f; GetSystemTimeAsFileTime(&f); return (u64)f.dwHighDateTime << 32 | f.dwLowDateTime; }
+static wchar_t triesLast[300];
 static void tries_text(void) {
-    static wchar_t last[300]; wchar_t t[300]; u64 tick = GetTickCount64(); int left = TRY_MAX - (int)tries.count, s = waitTo > tick ? (int)((waitTo - tick + 999) / 1000) : 0, on = left > 0 && !s; if (state != S_LOCKED) { last[0] = 0; return; }
+    wchar_t *last = triesLast, t[300]; u64 tick = GetTickCount64(); int left = TRY_MAX - (int)tries.count, s = waitTo > tick ? (int)((waitTo - tick + 999) / 1000) : 0, on = left > 0 && !s; if (state != S_LOCKED) { last[0] = 0; return; }
     if (left <= 0) lstrcpyW(t, L"The password was wrong 7 times, so only your recovery key opens this vault now. Your files are safe.");
     else if (s) swprintf(t, 300, L"Wrong password. You can try again in %d:%02d.\n%d %ls left. After that, only your recovery key works.", s / 60, s % 60, left, left == 1 ? L"try" : L"tries");
     else if (tries.count) swprintf(t, 300, L"The vault is locked.\n%d password %ls left. After that, only your recovery key works.", left, left == 1 ? L"try" : L"tries");
@@ -770,7 +771,7 @@ static void go(int s) {
         SetWindowTextW(hmain, L"BLCIT");
     } else if (s == S_FILES) { wchar_t t[100] = L"BLCIT"; if (vault_is_file(vlt)) swprintf(t, 100, L"%ls - BLCIT", vault_label(vlt)); SetWindowTextW(hmain, t); }
     else { wchar_t t[700]; swprintf(t, 700, L"%ls - BLCIT", openName); SetWindowTextW(hmain, t); SetWindowTextW(hname, openName); }
-    layout(); InvalidateRect(hmain, NULL, TRUE); buttons(); tries_text(); if (s == S_LOCKED) tries_load();
+    layout(); InvalidateRect(hmain, NULL, TRUE); buttons(); triesLast[0] = 0; if (s == S_LOCKED) tries_load(); else tries_text();
     SetFocus(s == S_WELCOME ? hGo : s == S_LOCKED ? IsWindowEnabled(hPass) ? hPass : hAlt : s == S_FILES ? hlist : s == S_GRID ? hgrid : s == S_TEXT ? htext : s == S_ARC ? harc : himg);
 }
 static int close_view(void) {                                            /* 0 = the user wants to stay */
@@ -816,8 +817,8 @@ static void do_newtext(void) {
     if (held()) return;
     wchar_t n[600] = L"Notes.txt"; u8 id[16]; if (!app_ask_name(L"New text file", L"Name (use / to put it in a folder):", n, 580) || !vlt || held()) return;
     if (!ext_of(n)[0]) lstrcatW(n, L".txt");
+    if (!leave_view() || !vlt || wantLock) return;                       /* first, because the user may choose to stay */
     Wr *w = wr_new(vlt); if (!w || !wr_done(w, n, 0, NULL, 1, id)) { warn(NULL, L"The file could not be created. The disk may be full."); return; }
-    if (!leave_view()) return;
     app_changed(); Item x; File *f = vault_file(vlt, id); if (f && vault_item(vlt, id, &x)) { lstrcpynW(openName, x.name, 600); free(x.name); if (text_open(f, id, 0)) go(S_TEXT); } file_free(f);
 }
 static void do_export(void) {
@@ -856,7 +857,7 @@ static void do_rename(void) {
 static void do_delete(void) {
     u8 (*ids)[16]; if (!vlt || busy()) return; int n = selected(&ids); if (!n) { free(ids); return; }
     static const wchar_t *b[] = { L"Delete for good" }; wchar_t h[200], t[700]; swprintf(h, 200, L"Delete %ls from the vault?", files_text(n)); swprintf(t, 700, L"%ls%lsThis also removes the backup copy. It cannot be undone.", n == 1 ? focused()->name : L"", n == 1 ? L"\n\n" : L"");
-    if (choose(h, t, b, 1, TD_WARNING_ICON) == 0 && vlt && !vj) { if (!vault_delete(vlt, (const u8 (*)[16])ids, n)) warn(NULL, L"The vault's list could not be saved."); app_changed(); say(L"Deleted"); }
+    if (choose(h, t, b, 1, TD_WARNING_ICON) == 0 && vlt && !vj) { int ok = vault_delete(vlt, (const u8 (*)[16])ids, n); app_changed(); say(ok ? L"Deleted" : L"Nothing was deleted"); if (!ok) warn(NULL, L"Nothing was deleted, because the vault's list could not be saved. The disk may be full."); }
     free(ids);
 }
 
@@ -913,12 +914,15 @@ static void opened(Vault *v) {
     vlt = v; lstrcpynW(vaultDir, vault_dir(v), P); remember(); clear_box(hmain, IDC_PASS); clear_box(hmain, IDC_CODE); SetWindowTextW(hsearch, L""); lastInput = GetTickCount64(); sortCol = 0; sortDesc = 0;
     list_load(); say(nrow && !vault_is_file(v) ? L"Ready. To carry this vault to other devices, use File, Make a single-file copy." : nrow ? L"Ready" : L"Drag files into this window to encrypt them"); go(S_FILES);
     if (vault_repaired(v)) warn(NULL, L"The vault's list was damaged, so BLCIT rebuilt it from an older copy and from the files themselves. Please check that everything is here.\n\nSome names may be older ones.");
-    bk_start(); if (mergeNext[0]) merge_with(mergeNext); mergeNext[0] = 0;
+    bk_start();
+    if (text_restore(openName, 600)) { int m = mergeNext[0] != 0; go(S_TEXT); warn(NULL, m ? L"This text could not be saved when the vault locked, so BLCIT kept it. It is still not saved. Press Ctrl+S to save it.\n\nThe other copy has not been merged. Save this first, then use File, Merge another copy." : L"This text could not be saved when the vault locked, so BLCIT kept it. It is still not saved. Press Ctrl+S to save it."); }
+    else if (mergeNext[0]) merge_with(mergeNext);
+    mergeNext[0] = 0;
 }
 static void do_lock(void) {
     MSG q; wantLock = 0; if (!vlt) return;
     if (vj) { InterlockedExchange(&vpr.cancel, 1); wantLock = 1; WaitForSingleObject(vjThread, INFINITE); while (PeekMessageW(&q, hmain, WM_VDONE, WM_VDONE, PM_REMOVE)) vj_done((VJob *)q.lParam); wantLock = 0; }
-    if (state == S_TEXT) { if (text_dirty()) text_save(); text_close(); }
+    if (state == S_TEXT) text_lock();
     grid_close(); img_close(); arc_close(); bk_stop(); clip_clear(); list_free(); SetWindowTextW(hsearch, L""); SetWindowTextW(hname, L""); wipe(openName, sizeof openName); say(L"");
     vault_close(vlt); vlt = NULL; go(S_LOCKED);
 }
@@ -1095,7 +1099,7 @@ static void command(int id) {
     case IDM_BOX: do_box(); return; case IDM_KEEP: do_keep(); return;
     case IDM_SINGLE: do_single(); return; case IDM_COPYTO: do_copyto(); return; case IDM_MERGE: do_merge(); return; case IDM_SHRINK: do_shrink(); return;
     case IDM_BACKUPNOW: if (backupDir[0]) bk_start(); else do_backupdir(); return;
-    case IDM_ABOUT: MessageBoxW(hmain, L"BLCIT 2.2.0\n\nAn encrypted vault with table, text, picture and zip tools inside, and a Black Box for files you do not trust. AES-256-GCM, with keys made by scrypt.\n\nMIT licence. github.com/joherasys/BLCIT", L"About BLCIT", MB_OK); return;
+    case IDM_ABOUT: MessageBoxW(hmain, L"BLCIT 2.2.1\n\nAn encrypted vault with table, text, picture and zip tools inside, and a Black Box for files you do not trust. AES-256-GCM, with keys made by scrypt.\n\nMIT licence. github.com/joherasys/BLCIT", L"About BLCIT", MB_OK); return;
     }
     if (state == S_GRID) { if (id >= IDM_EXPORT && id <= IDM_DPIPE) { if (id == IDM_CANCEL && !grid_busy()) go_back(); else grid_command(id); } return; }
     if (state == S_TEXT) { if (id == IDM_CANCEL) go_back(); else text_command(id); return; }
@@ -1148,6 +1152,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CLOSE:
         if (vlt && !leave_view()) return 0;
         if (vj && vj->type != VJ_PEEK) { static const wchar_t *b[] = { L"Stop and close\nFiles that are already in the vault stay there." }; if (choose(L"BLCIT is still working", note, b, 1, NULL) != 0) return 0; }
+        if (text_kept()) { static const wchar_t *b[] = { L"Close and lose the text" }; if (choose(L"Some text is still not saved", L"It could not be saved when the vault locked, so BLCIT is keeping it until you unlock that vault again. Closing BLCIT throws it away.", b, 1, TD_WARNING_ICON) != 0) return 0; }
         ShowWindow(h, SW_HIDE); do_lock(); DestroyWindow(h); return 0;
     case WM_DESTROY: WTSUnRegisterSessionNotification(h); PostQuitMessage(0); return 0;
     }
