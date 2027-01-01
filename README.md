@@ -1,6 +1,6 @@
 # BLCIT
 
-An encrypted vault for Windows, written in plain C. Drop files in and they are encrypted. They open only inside the app, which has its own viewers for tables, text and pictures.
+An encrypted vault for Windows and Linux, written in plain C. Drop files in and they are encrypted. They open only inside the app, which has its own viewers for tables, text and pictures.
 
 A vault is one file. Copy it to another computer that has BLCIT and it opens there.
 
@@ -9,6 +9,8 @@ A vault is one file. Copy it to another computer that has BLCIT and it opens the
 ## Download
 
 Get `BLCIT2.exe` from the [latest release](https://github.com/joherasys/BLCIT/releases/latest) and run it. There is nothing to install. It needs 64-bit Windows 10 (version 2004 or later) or Windows 11.
+
+**Linux:** get the `.deb` from [BLCIT for Linux 1.0.0](https://github.com/joherasys/BLCIT/releases/tag/linux-v1.0.0) and run `sudo apt install ./blcit_1.0.0_amd64.deb`. It needs Ubuntu 22.04, Debian 12, Linux Mint 21 or newer. [Moving your vault from Windows to Linux](linux/MOVING.md) has the steps. The rest of this page is about the Windows app; [linux/README.md](linux/README.md) says what differs.
 
 The app is not code-signed, so Windows may show a warning the first time you run it.
 
@@ -125,6 +127,7 @@ You need [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases). `build.b
 - `src/kid.c`, `src/gz.c`: the helper itself. It is packed inside `BLCIT2.exe`
 - `src/core.c`, `src/json.c`, `src/xlsx.c`, `src/grid.c`: tables
 - `src/text.c`, `src/image.c`, `src/strip.c`, `src/main.c`: the window (`strip.c` is the progress bar)
+- `linux/`: the Linux app: its window, and a thin layer that lets the same vault code run there
 - `tests/`: engine tests, a helper that lies (`liar.c`) and one that tries to break out (`escape.c`)
 
 MIT licence.

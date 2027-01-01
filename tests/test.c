@@ -1,4 +1,8 @@
+#ifdef __linux__
+#include "../linux/test.h"
+#else
 #include <winsock2.h>
+#endif
 /* Engine tests. build.bat test */
 #include "../src/vault.h"
 #include "../src/crypto.h"
@@ -12,7 +16,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#ifndef __linux__
 #include <psapi.h>
+#endif
 
 static int bad, all;
 #define OK(x) do { all++; if (!(x)) { bad++; printf("FAILED line %d: %s\n", __LINE__, #x); } } while (0)
@@ -92,10 +98,14 @@ static void t_scratch(void) {                                            /* read
     File *f = temp_new(); Io *io = io_open(f); char t[64]; OK(f && io); int ok = 1; u64 n = 0;
     for (int i = 0; i < 40000; i++) { int l = sprintf(t, "line %d plaintext\n", i); ok &= file_add(f, t, l); n += l; if (i % 37 == 0) { char g[64]; ok &= io_read(io, n - l, g, l) && !memcmp(g, t, l); } }
     OK(ok && file_size(f) == n); OK(!io_read(io, n - 1, t, 2));
+#ifndef __linux__                                                         /* there, a scratch file has no name that could be looked up */
     wchar_t d[MAX_PATH], p[MAX_PATH * 2]; GetTempPathW(MAX_PATH, d); swprintf(p, 500, L"%lsBLCIT2\\*.tmp", d); WIN32_FIND_DATAW w; HANDLE h = FindFirstFileW(p, &w); int seen = 0, leak = 0;
     if (h != INVALID_HANDLE_VALUE) do { swprintf(p, 500, L"%lsBLCIT2\\%ls", d, w.cFileName); size_t m; u8 *b = slurp(p, &m); if (b) { seen++; for (size_t i = 0; i + 9 < m; i++) if (!memcmp(b + i, "plaintext", 9)) leak = 1; free(b); } } while (FindNextFileW(h, &w)); FindClose(h);
-    OK(seen && !leak); io_close(io); file_free(f);
+    OK(seen && !leak);
+#endif
+    io_close(io); file_free(f);
 }
+#ifndef __linux__
 static void t_view(Vault *v) {                                           /* 300 MB through a 256 MB window, from several places */
     Wr *w = wr_new(v); u32 *b = malloc(1 << 20); u8 id[16]; int ok = 1; for (u32 i = 0; i < 300; i++) { for (u32 k = 0; k < 262144; k++) b[k] = i * 262144 + k; ok &= wr_add(w, b, 1 << 20); }
     ok &= wr_done(w, L"big.bin", 0, NULL, 1, id); OK(ok); File *f = vault_file(v, id); const u32 *p = (const u32 *)view_open(f); OK(p != NULL);
@@ -119,6 +129,7 @@ static void t_deflate(void) {
     }
     free(a);
 }
+#endif
 static int cell(Csv *c, u32 row, int col, const char *want) {
     Block *b = block_load(c, c->h, row / 64); const char *p, *t = ""; u32 n = 0, m; Field f; Buf s = {0}; int ok = 0; if (b && row_of_block(c, b, row % 64, &p, &n)) { const char *e = p + n; for (int i = 0; next_field(c, &p, e, &f); i++) if (i == col) { t = field_text(&f, &s, &m); ok = m == strlen(want) && !memcmp(t, want, m); if (!ok) printf("  got \"%.*s\"\n", (int)m, t); } } block_free(b); free(s.b); return ok;
 }
@@ -129,11 +140,18 @@ static void t_tables(Vault *v) {
     Cond k; u64 *bits = NULL, cnt = 0; cond_set(&k, 1, OP_CONTAINS, "\"77\"", 4); OK(csv_filter(c, &k, 1, 0, &pr, &bits, &cnt) && cnt == 200); SortInfo si; u32 *o = csv_sort(c, bits, cnt, 2, 1, &pr, &si); OK(o && si.numeric); Totals t; OK(csv_totals(c, NULL, 0, &pr, &t) && t.sum == (double)rows * (rows - 1) / 2);
     Wr *w = wr_new(v); OK(csv_export(c, bits, o, cnt, 1, w, &pr) && wr_done(w, L"rows.csv", 0, NULL, 1, id2)); csv_close(c); f = vault_file(v, id2); c = csv_open(f, 0, 1, 1, &pr); file_free(f); OK(c && csv_index(c, &pr) && c->nrows == 201 && cell(c, 0, 2, "score")); csv_close(c); free(bits); free(o);
     f = vault_file(v, id); c = csv_open(f, 1, 0, 0, &pr); file_free(f); OK(c && csv_index(c, &pr) && c->nrows == (u64)rows + 1 && c->ncols == 1 && cell(c, 1, 0, "0,\"n, \"\"0\"\"\",0")); csv_close(c);      /* plain lines */
+#ifndef __linux__
     n = sprintf(b, "{\"info\":1,\"people\":["); for (int i = 0; i < 50000; i++) n += sprintf(b + n, "%s{\"id\":%d,\"at\":{\"city\":\"Kisumu %d\"}}", i ? "," : "", i, i); n += sprintf(b + n, "]}");
     OK(put_item(v, L"p.json", b, n, id)); f = vault_file(v, id); Json *j = json_open(f, L"p.json", &pr); file_free(f); OK(j && json_count(j) == 2); if (j) { c = json_begin(j, &pr); OK(c && json_load(j, json_default(j), c, &pr) && c->nrows == 50001 && cell(c, 0, 1, "at.city") && cell(c, 40001, 1, "Kisumu 40000")); csv_close(c); json_close(j); }
     static const wchar_t u16[] = L"\xFEFF[{\"a\":\"caf\u00e9\"},{\"a\":\"x\"}]"; OK(put_item(v, L"u.json", u16, sizeof u16 - 2, id)); f = vault_file(v, id); j = json_open(f, L"u.json", &pr); file_free(f); OK(j != NULL); if (j) { c = json_begin(j, &pr); OK(c && json_load(j, 0, c, &pr) && cell(c, 1, 0, "caf\xC3\xA9")); csv_close(c); json_close(j); }
+#endif
     OK(!pr.failed); if (pr.failed) printf("  %ls\n", pr.err); free(b);
 }
+static void t_excel(Vault *v) {                                          /* x.xlsx is made by tests/make.py */
+    Source s; Prog pr = {0}; OK(vault_import(v, at(L"x.xlsx"), L"x.xlsx", &s, &pr)); source_close(&s); File *f = vault_file(v, s.id); OK(xlsx_probe(f) == 1); Xlsx *x = xlsx_open(f, &pr); file_free(f); OK(x && xlsx_count(x) == 1); if (!x) return;
+    Csv *t = xlsx_begin(x, 1, &pr); OK(t && xlsx_load(x, 0, t, &pr) && t->nrows == 3 && cell(t, 1, 0, "Achieng") && cell(t, 2, 1, "42.5")); csv_close(t); xlsx_close(x);
+}
+#ifndef __linux__
 /* Files made by Python (tests/make.py) are read here, and a zip made here is checked by Python. */
 static int inside(Peek *a, const wchar_t *name, const void *b, size_t n) {      /* one file inside, unpacked and compared */
     Prog pr = {0}; int i = 0; while (i < peek_count(a) && wcscmp(peek_item(a, i)->name, name)) i++; if (i == peek_count(a) || peek_item(a, i)->size != n) return 0;
@@ -178,6 +196,7 @@ static void t_archives(Vault *v) {
     File *f = vault_file(v, id[9]); OK(xlsx_probe(f) == 1); Xlsx *x = xlsx_open(f, &pr); file_free(f); OK(x && xlsx_count(x) == 1); if (x) { Csv *t = xlsx_begin(x, 1, &pr); OK(t && xlsx_load(x, 0, t, &pr) && t->nrows == 3 && cell(t, 1, 0, "Achieng") && cell(t, 2, 1, "42.5")); csv_close(t); xlsx_close(x); }
     free(big);
 }
+#endif
 /* ---------- single-file vaults ---------- */
 static const char *PW = "correct horse";
 static u8 lastRec[20];
@@ -311,6 +330,7 @@ static void t_limit(void) {                                              /* a dr
     vault_limit = 14000000; v = re(L"lim.blcit"); OK(v && !put_item(v, L"too much", b, 3000000, id) && count(v) == 4); OK(put_item(v, L"small", b, 1000, id) && count(v) == 5); OK(vault_backup(v, at(L"lim2.blcit"), &pr, &cp)); vault_close(v);
     vault_limit = 0; w = re(L"lim2.blcit"); OK(put_item(w, L"extra", b, 3000000, id)); vault_close(w); vault_limit = 14000000; v = re(L"lim.blcit"); OK(!vault_merge(v, at(L"lim2.blcit"), 1, 0, &m, &pr) && count(v) == 5); vault_close(v); vault_limit = 0; v = re(L"lim.blcit"); OK(count(v) == 5); vault_close(v); free(b);
 }
+#ifndef __linux__
 /* test.exe <folder> bigconv <GB>: a folder vault with one huge file, made into a single file, copied, and merged */
 static void bigconv(double gb) {
     u8 a[20] = { 5 }, id[16]; Vault *v, *w; Prog pr = {0}; int n, miss, cp; Merge m; u64 want = (u64)(gb * 1e9), h = 1; u8 *b = malloc(1 << 20); ULONGLONG t = GetTickCount64();
@@ -403,6 +423,7 @@ static void t_damage(int part) {
     }
     printf("  %d damaged files tried, %d still gave something\n", tried, opened);
 }
+#endif
 /* ---------- bugs fixed in 2.2.1 ---------- */
 static u8 fxId[16]; static Vault *fxV; static int fxArmed, fxOk;
 static void fx_tap(int op, u64 off, const void *p, size_t n) { (void)off; (void)p; if (fxArmed && !op && n > 65000) { fxArmed = 0; fxOk = edit(fxV, fxId, "third"); } }      /* saves a file while a backup is busy with another one */
@@ -423,26 +444,38 @@ static void t_fixes(void) {
     u8 vid2[16] = {0}; k = mk(L"fx2.blcit", vid2); OK(!vault_unseal(k, s, n, &m)); vault_close(k); s[n - 1] ^= 1; OK(!vault_unseal(fxV, s, n, &m)); free(s); vault_close(fxV);
     /* the same delete in a folder vault */
     rnd(a, 20); OK(vault_create(at(L"fxdir"), PW, a, a, &fxV) == V_OK); OK(put_item(fxV, L"one", "1", 1, id[0]) && put_item(fxV, L"two", "2", 1, id[1]));
+#ifdef __linux__
+    chmod(w_unpath(at(L"fxdir")), 0500); OK(!vault_delete(fxV, (const u8 (*)[16])id, 2) && count(fxV) == 2); chmod(w_unpath(at(L"fxdir")), 0700);
+#else
     HANDLE h[4]; int nh = 0; WIN32_FIND_DATAW d; HANDLE q = FindFirstFileW(at(L"fxdir\\index*"), &d); if (q != INVALID_HANDLE_VALUE) { do { swprintf(o, 600, L"fxdir\\%ls", d.cFileName); h[nh] = CreateFileW(at(o), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL); if (h[nh] != INVALID_HANDLE_VALUE) nh++; } while (nh < 4 && FindNextFileW(q, &d)); FindClose(q); }
     OK(nh > 0); OK(!vault_delete(fxV, (const u8 (*)[16])id, 2) && count(fxV) == 2); while (nh) CloseHandle(h[--nh]);
+#endif
     OK(has(fxV, L"one", "1") && has(fxV, L"two", "2")); vault_close(fxV); fxV = re(L"fxdir"); OK(count(fxV) == 2 && has(fxV, L"one", "1")); OK(vault_delete(fxV, (const u8 (*)[16])id, 1) && count(fxV) == 1); vault_close(fxV); free(b);
 }
 int wmain(int ac, wchar_t **av) {
+#ifndef __linux__
     GetModuleFileNameW(NULL, bb_exe, 1000); wcscpy(wcsrchr(bb_exe, '\\') + 1, L"kid.exe");
+#endif
     setvbuf(stdout, NULL, _IONBF, 0); crypto_init(); lstrcpynW(root, ac > 1 ? av[1] : L".", 600);
     if (ac > 3 && !wcscmp(av[2], L"qr")) { char t[300]; Qr q; WideCharToMultiByte(CP_UTF8, 0, av[3], -1, t, 300, NULL, NULL); if (!qr_make(&q, t)) return 1; for (int y = 0; y < q.n; y++) { for (int x = 0; x < q.n; x++) putchar(q.m[y][x] ? '1' : '0'); putchar('\n'); } return 0; }
+#ifndef __linux__
     if (ac > 3 && !wcscmp(av[2], L"bigconv")) { bigconv(_wtof(av[3])); printf("%d failed\n", bad); return bad != 0; }
     if (ac > 3 && !wcscmp(av[2], L"bench")) { bench(_wtof(av[3])); printf("%d failed\n", bad); return bad != 0; }
+#endif
     /* each part stands alone, so build.bat runs them side by side */
     const wchar_t *part = ac > 2 ? av[2] : L"";
 #define PART(n) (!part[0] || !wcscmp(part, n))
+#ifndef __linux__
     if (PART(L"blackbox")) t_blackbox();
     if (PART(L"escape")) t_escape();
     for (int i = 0; i < 5; i++) { wchar_t n[10]; swprintf(n, 10, L"torn%d", i); if (PART(n)) t_torn(i); }
     if (part[0] && !wcsncmp(part, L"hurt", 4)) t_damage(part[4]);
+#endif
     if (PART(L"basics")) { t_crypto(); t_names(); t_scratch(); }
     if (PART(L"vault")) t_vault();
+#ifndef __linux__
     if (PART(L"deflate")) t_deflate();
+#endif
     if (PART(L"box")) t_box();
     if (PART(L"fixes")) t_fixes();
     if (PART(L"merge")) t_merge();
@@ -450,8 +483,12 @@ int wmain(int ac, wchar_t **av) {
     if (PART(L"limit")) t_limit();
     if (PART(L"tries")) t_tries();
     for (int i = 1; i < 5; i++) { wchar_t n[10]; swprintf(n, 10, L"crash%d", i); if (PART(n)) t_crash(i); }
-    static const struct { const wchar_t *n; void (*f)(Vault *); } P[] = { { L"view", t_view }, { L"tables", t_tables }, { L"archives", t_archives } };
-    for (int i = 0; i < 3; i++) if (PART(P[i].n)) { u8 a[20]; Vault *v; wchar_t d[40]; rnd(a, 20); swprintf(d, 40, L"v-%ls", P[i].n); OK(vault_create(at(d), "correct horse", a, a, &v) == V_OK); if (v) { P[i].f(v); vault_close(v); }
+    static const struct { const wchar_t *n; void (*f)(Vault *); } P[] = { { L"tables", t_tables }, { L"excel", t_excel },
+#ifndef __linux__
+        { L"view", t_view }, { L"archives", t_archives },
+#endif
+    };
+    for (int i = 0; i < (int)(sizeof P / sizeof *P); i++) if (PART(P[i].n)) { u8 a[20]; Vault *v; wchar_t d[40]; rnd(a, 20); swprintf(d, 40, L"v-%ls", P[i].n); OK(vault_create(at(d), "correct horse", a, a, &v) == V_OK); if (v) { P[i].f(v); vault_close(v); }
         lstrcatW(d, L".blcit"); OK(vault_make(at(d), L"Test", a, "correct horse", a, a, &v) == V_OK); if (v) { P[i].f(v); vault_close(v); } }
     printf("%ls: %d checks, %d failed\n", part[0] ? part : L"all", all, bad); return bad != 0;
 }

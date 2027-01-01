@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=BLCIT
+Comment=Encrypted vault for your files
+Exec=blcit %f
+Icon=blcit
+Terminal=false
+Categories=Utility;Security;
+MimeType=application/x-blcit;
+StartupWMClass=blcit
