@@ -16,7 +16,7 @@
 _Static_assert(sizeof(wchar_t) == 2, "build with -fshort-wchar");
 
 typedef int BOOL; typedef uint32_t DWORD, UINT; typedef uint16_t WORD; typedef uint8_t BYTE; typedef uint32_t ULONG; typedef int32_t LONG; typedef int64_t LONG64, LONGLONG; typedef uint64_t ULONGLONG;
-typedef void *PVOID, *HMODULE; typedef unsigned char *PUCHAR; typedef size_t SIZE_T; typedef struct WObj *HANDLE;
+typedef void *PVOID, *HMODULE, *FARPROC; typedef unsigned char *PUCHAR; typedef size_t SIZE_T; typedef struct WObj *HANDLE;
 #ifndef TRUE
 #define TRUE 1
 #define FALSE 0
@@ -73,6 +73,7 @@ enum { FileEndOfFileInfo, FileRenameInfo, FileDispositionInfo };
 enum { GetFileExInfoStandard };
 HANDLE CreateFileW(const wchar_t *path, DWORD access, DWORD share, void *sa, DWORD how, DWORD flags, HANDLE t);
 HANDLE ReOpenFile(HANDLE h, DWORD access, DWORD share, DWORD flags);
+HANDLE w_fd(int fd);                                                      /* takes over a pipe or file that is already open. Linux only */
 BOOL CloseHandle(HANDLE h);
 BOOL ReadFile(HANDLE h, void *b, DWORD n, DWORD *got, OVERLAPPED *o);
 BOOL WriteFile(HANDLE h, const void *b, DWORD n, DWORD *put, OVERLAPPED *o);
@@ -101,6 +102,13 @@ BOOL GetVolumeInformationW(const wchar_t *root, wchar_t *name, DWORD nn, DWORD *
 DWORD GetTempPathW(DWORD cap, wchar_t *o);
 BOOL GetComputerNameW(wchar_t *o, DWORD *n);
 
+/* for the helper of the Black Box */
+#define STD_INPUT_HANDLE 0
+#define STD_OUTPUT_HANDLE 1
+#define GetStdHandle w_fd
+#define ExitProcess _exit
+void _exit(int) __attribute__((noreturn));
+
 /* memory */
 #define MEM_COMMIT 0x1000
 #define MEM_RESERVE 0x2000
@@ -127,6 +135,9 @@ HANDLE CreateSemaphoreW(void *sa, LONG n, LONG max, const wchar_t *name);
 BOOL ReleaseSemaphore(HANDLE h, LONG n, LONG *was);
 DWORD WaitForSingleObject(HANDLE h, DWORD ms);                             /* ms is always INFINITE here */
 DWORD WaitForMultipleObjects(DWORD n, const HANDLE *h, BOOL all, DWORD ms);
+typedef struct { pthread_mutex_t m; int done; } INIT_ONCE, *PINIT_ONCE;
+#define INIT_ONCE_STATIC_INIT { PTHREAD_MUTEX_INITIALIZER, 0 }
+static inline BOOL InitOnceExecuteOnce(INIT_ONCE *o, BOOL (*f)(PINIT_ONCE, PVOID, PVOID *), PVOID a, PVOID *b) { pthread_mutex_lock(&o->m); if (!o->done) o->done = f(o, a, b); int ok = o->done; pthread_mutex_unlock(&o->m); return ok; }
 typedef pthread_mutex_t CRITICAL_SECTION; typedef pthread_cond_t CONDITION_VARIABLE; typedef pthread_rwlock_t SRWLOCK;
 void InitializeCriticalSection(CRITICAL_SECTION *c);
 static inline void DeleteCriticalSection(CRITICAL_SECTION *c) { pthread_mutex_destroy(c); }
@@ -150,6 +161,8 @@ static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG was
 
 /* time */
 void GetSystemTimeAsFileTime(FILETIME *f);
+BOOL FileTimeToLocalFileTime(const FILETIME *f, FILETIME *o);
+BOOL FileTimeToDosDateTime(const FILETIME *f, WORD *d, WORD *t);
 ULONGLONG GetTickCount64(void);
 void Sleep(DWORD ms);
 
@@ -188,6 +201,8 @@ int w_sprintf(wchar_t *o, size_t cap, const wchar_t *f, ...);              /* %l
 #define swprintf w_sprintf
 #define _wcsdup w_dup
 #define _wcsnicmp w_nicmp
+#define _wcsicmp lstrcmpiW
+static inline char *lstrcpynA(char *o, const char *s, int cap) { snprintf(o, (size_t)cap, "%s", s); return o; }
 #define _wtof w_tof
 #define _wtoi(s) ((int)w_tof(s))
 #define _stricmp strcasecmp

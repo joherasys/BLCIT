@@ -1,6 +1,8 @@
 #include "blackbox.h"
 #include "crypto.h"
+#ifndef __linux__
 #include <userenv.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -17,6 +19,9 @@ const wchar_t *bb_why(u32 c) {
     return c < B_CODES ? t[c] : t[B_CRASH];
 }
 
+#ifdef __linux__
+#include "../linux/helper.h"
+#else
 /* ---------- the helper process ---------- */
 #define APPC L"BLCIT.BlackBox"
 typedef struct { HANDLE proc, job, in, out, done, dog; Prog *pr; int used; } Box;
@@ -84,6 +89,8 @@ static int bb_start(Box *b, Prog *pr) {                      /* Windows can refu
 }
 static void bb_end(Box *b) { bb_stop(b); }
 void bb_quit(void) { DeleteAppContainerProfile(APPC); }     /* leaves nothing behind in Windows */
+
+#endif
 
 /* ---------- one conversation ---------- */
 typedef struct { Io *io; HANDLE h; u64 base, size; } From;
@@ -224,9 +231,10 @@ int bb_picture(File *f, BoxPic *o, Prog *pr) {
     if (from_open(&s, f, NULL) && c) { set_cmd(c, DO_PICTURE, L"", NULL); InterlockedExchange64(&pr->done, 0); InterlockedExchange64(&pr->total, (LONG64)s.size + 1); r = talk(&b, c, &s, &k, pr, &d); bb_end(&b); }
     from_close(&s); free(c); if (r == B_OK && x.at == x.all && x.all) return 1;
     if (o->px) VirtualFree(o->px, 0, MEM_RELEASE);
-    o->px = NULL; if (r != B_STOP && !pr->cancel) fail(pr, r == B_CRASH || r == B_START ? bb_why(r) : L"This picture could not be opened. It may be damaged, or of a type Windows cannot show."); return 0;
+    o->px = NULL; if (r != B_STOP && !pr->cancel) fail(pr, r == B_CRASH || r == B_START ? bb_why(r) : L"This picture could not be opened. It may be damaged, or of a type this computer cannot show."); return 0;
 }
 
+#ifndef __linux__
 /* ---------- the virus scanner ---------- */
 int bb_scan(File *f, const wchar_t *name, Prog *pr) {
     static HRESULT (WINAPI *init)(LPCWSTR, void **), (WINAPI *scan)(void *, void *, ULONG, LPCWSTR, void *, int *); static void (WINAPI *uninit)(void *); enum { PART = 64 << 20, OVER = 1 << 20 };
@@ -242,6 +250,7 @@ int bb_scan(File *f, const wchar_t *name, Prog *pr) {
     if (b) { SecureZeroMemory(b, cap); free(b); }
     io_close(io); uninit(c); return res;
 }
+#endif
 int bb_can_run(const wchar_t *name) {
     static const wchar_t *x[] = { L"exe", L"com", L"scr", L"msi", L"msix", L"appx", L"dll", L"sys", L"cpl", L"bat", L"cmd", L"ps1", L"psm1", L"vbs", L"vbe", L"js", L"jse", L"wsf", L"wsh", L"hta", L"lnk", L"url", L"reg", L"jar", L"py", L"sh", L"php", L"apk", L"docm", L"dotm", L"xlsm", L"xltm", L"xlam", L"pptm", L"chm", L"iso", L"img", L"vhd", L"vhdx" };
     const wchar_t *d = wcsrchr(name, '.'); if (d) for (size_t i = 0; i < sizeof x / sizeof *x; i++) if (!_wcsicmp(d + 1, x[i])) return 1;

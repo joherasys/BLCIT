@@ -28,8 +28,7 @@ with zipfile.ZipFile(p("x.xlsx"), "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("xl/ss.xml", '<sst><si><t>name</t></si><si><t>score</t></si><si><t>Achieng</t></si><si><t>Otieno</t></si></sst>')
     z.writestr("xl/worksheets/s.xml", '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>7</v></c></row><row r="3"><c r="A3" t="s"><v>3</v></c><c r="B3"><v>42.5</v></c></row></sheetData></worksheet>')
 
-# ---------- for the Black Box, which only Windows has ----------
-if os.name != "nt": sys.exit()
+# ---------- for the Black Box ----------
 import struct, subprocess, zlib, hashlib
 w = lambda n, b: open(p(n), "wb").write(b)
 HEX = {"ssl.bin": "53616c7465645f5ff709a3a3574e320188b8029511eefb3558accb19f0a52b71539d2039d1c6f0236e8a6fd7f694ea5472d12e7af5221aacb0b073e4c4df09b1de49549229762a176de724274018f6b46fbab9e16fd1e6361a1bd560b8f27dcdccb1a169e783e83b6491d92b7584df8345919fab621f54386ff9c57cbfdf5387fc4fcde8b2b0aaf87a5edf1faa66d02902fb10dd458abf47817f56627322c2abc1e95a37cce1f74a1d40aceaea445ac19aa0f1822c42bc9d49f0558b3ff7f1ec9acb6724707f5347682682a921f64822755500fb195eec5af108c4cc97adaedd35296ee1961a707ff6fdb605e376a177a488281916bb3238e61a1880cc1a02d62eb8e8dc19af7667b37f00ec3012f07d623b11eda2945ef2f945174fce7f55a5c81a10939aa973c03ea2053446eec5cd70a51c295e46adc74ba608e6a69b22945d3d4ae4845a952d6a269ffc156430eb9528cf3eae6a9c603e12f2b930d57daa13362ff60b5addc0d2c7a4217457a3d7",
@@ -52,8 +51,22 @@ for i in range(5): deep = tarred([("l%d.zip" % i if i % 2 == 0 else "l%d.tar.gz"
 w("deep.bin", deep)
 w("mixed.bin", tarred([("site/a.php", b"<?php"), ("site/doc.docx", docx), ("site/old.zip", zipped([("x/1.txt", b"one"), ("2.txt", b"two")])), ("site/dump.sql.gz", gzip.compress(b"SELECT 1;")), ("site/bad.zip", b"PK\3\4" + b"junk" * 50), ("../../out.txt", b"o")]))
 w("doc.bin", docx); w("text.bin", b"just words\n"); w("odd.bin", bytes(range(256)) * 40); w("none.bin", b"")
-T = os.path.join(os.environ["SystemRoot"], "System32", "tar.exe"); os.makedirs(p("src/in"), exist_ok=True); w("src/in/big.txt", big); w("src/in/s.txt", b"small")
-for n, o in (("t.7z", ["--format=7zip"]), ("t.tar.xz", ["-J"]), ("t.tar.bz2", ["-j"]), ("t.tar.zst", ["--zstd"])): subprocess.run([T, "-cf", p(n), *o, "-C", p("src"), "in"], check=True)
+os.makedirs(p("src/in"), exist_ok=True); w("src/in/big.txt", big); w("src/in/s.txt", b"small")
+if os.name == "nt":
+    T = os.path.join(os.environ["SystemRoot"], "System32", "tar.exe")
+    for n, o in (("t.7z", ["--format=7zip"]), ("t.tar.xz", ["-J"]), ("t.tar.bz2", ["-j"]), ("t.tar.zst", ["--zstd"])): subprocess.run([T, "-cf", p(n), *o, "-C", p("src"), "in"], check=True)
+else:                                                                    # the same library that Windows' tar.exe uses
+    import ctypes as C
+    L = C.CDLL("libarchive.so.13"); V, I = C.c_void_p, C.c_int64
+    L.archive_write_new.restype = L.archive_entry_new.restype = V; L.archive_entry_set_size.argtypes = [V, I]; L.archive_write_data.argtypes = [V, C.c_char_p, C.c_size_t]; L.archive_write_data.restype = I
+    def must(r): assert r >= 0, r
+    for n, fm, fi in (("t.7z", "7zip", "none"), ("t.tar.xz", "ustar", "xz"), ("t.tar.bz2", "ustar", "bzip2")):
+        a = V(L.archive_write_new()); must(getattr(L, "archive_write_set_format_" + fm)(a)); must(getattr(L, "archive_write_add_filter_" + fi)(a)); must(L.archive_write_open_filename(a, os.fsencode(p(n))))
+        for m, x in (("in/big.txt", big), ("in/s.txt", b"small")):
+            e = V(L.archive_entry_new()); L.archive_entry_set_pathname(e, m.encode()); L.archive_entry_set_size(e, len(x)); L.archive_entry_set_filetype(e, 0o100000); L.archive_entry_set_perm(e, 0o644); must(L.archive_write_header(a, e)); assert L.archive_write_data(a, x, len(x)) == len(x); L.archive_entry_free(e)
+        must(L.archive_write_close(a)); L.archive_write_free(a)
+    Z = C.CDLL("libzstd.so.1"); Z.ZSTD_createCCtx.restype = V; Z.ZSTD_compressBound.argtypes = [C.c_size_t]; Z.ZSTD_compressBound.restype = Z.ZSTD_compress2.restype = C.c_size_t; Z.ZSTD_compress2.argtypes = [V, V, C.c_size_t, C.c_char_p, C.c_size_t]
+    x = tarred([("in/big.txt", big), ("in/s.txt", b"small")], "w"); c = V(Z.ZSTD_createCCtx()); Z.ZSTD_CCtx_setParameter(c, 201, 1); o = C.create_string_buffer(Z.ZSTD_compressBound(len(x))); k = Z.ZSTD_compress2(c, o, len(o), x, len(x)); w("t.tar.zst", o.raw[:k])      # with a checksum, as the zstd program does
 def vint(n):
     o = b""
     while True:

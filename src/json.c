@@ -266,8 +266,12 @@ static int map_open(Json *j, Prog *pr) {
 }
 /* Touching a damaged piece raises an exception. */
 static int guarded(int (*f)(void *), void *arg, Prog *pr) {
+#ifdef __linux__
+    int r; return view_try(f, arg, &r) ? r : fail(pr, READERR);
+#else
     __try { return f(arg); }
     __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { return fail(pr, READERR); }
+#endif
 }
 static void explain(Json *j, wchar_t *o, Rd *r) {
     u64 line = 1; const char *q = j->p, *at = r->at < j->p ? j->p : r->at;

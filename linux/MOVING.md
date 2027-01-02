@@ -17,7 +17,7 @@ You can also send the file another way, such as a network folder or cloud storag
 
 Ubuntu 22.04 or newer, Debian 12 or newer, Linux Mint 21 or newer, on a 64-bit Intel or AMD computer. Download the `.deb` from the releases page, then run this in the folder it was saved to:
 
-    sudo apt install ./blcit_1.0.0_amd64.deb
+    sudo apt install ./blcit_1.1.0_amd64.deb
 
 ## 3. On Linux: open the vault
 

@@ -5,14 +5,18 @@
 typedef void *BCRYPT_ALG_HANDLE, *BCRYPT_HASH_HANDLE, *BCRYPT_KEY_HANDLE; typedef LONG NTSTATUS;
 #define BCRYPT_SHA1_ALGORITHM L"SHA1"
 #define BCRYPT_SHA256_ALGORITHM L"SHA256"
+#define BCRYPT_SHA512_ALGORITHM L"SHA512"
+#define BCRYPT_MD5_ALGORITHM L"MD5"
 #define BCRYPT_AES_ALGORITHM L"AES"
 #define BCRYPT_ALG_HANDLE_HMAC_FLAG 8
 #define BCRYPT_CHAINING_MODE L"ChainingMode"
 #define BCRYPT_CHAIN_MODE_GCM L"ChainingModeGCM"
+#define BCRYPT_CHAIN_MODE_CBC L"ChainingModeCBC"
 #define BCRYPT_USE_SYSTEM_PREFERRED_RNG 2
 typedef struct { PUCHAR pbNonce, pbAuthData, pbTag; ULONG cbNonce, cbAuthData, cbTag; } BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO;
 #define BCRYPT_INIT_AUTH_MODE_INFO(i) memset(&(i), 0, sizeof(i))
 NTSTATUS BCryptOpenAlgorithmProvider(BCRYPT_ALG_HANDLE *h, const wchar_t *id, const wchar_t *who, ULONG flags);
+static inline NTSTATUS BCryptCloseAlgorithmProvider(BCRYPT_ALG_HANDLE h, ULONG flags) { (void)h; (void)flags; return 0; }
 NTSTATUS BCryptSetProperty(BCRYPT_ALG_HANDLE h, const wchar_t *k, PUCHAR v, ULONG n, ULONG flags);
 NTSTATUS BCryptGenRandom(BCRYPT_ALG_HANDLE h, PUCHAR p, ULONG n, ULONG flags);
 NTSTATUS BCryptCreateHash(BCRYPT_ALG_HANDLE a, BCRYPT_HASH_HANDLE *h, PUCHAR o, ULONG on, PUCHAR k, ULONG kn, ULONG flags);

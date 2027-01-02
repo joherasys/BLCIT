@@ -17,6 +17,9 @@ void  io_close(Io *io);
 int   io_read(Io *io, u64 off, void *dst, size_t n);       /* all or nothing */
 const char *view_open(File *f);       /* the whole file as read-only memory; damaged pieces raise an access violation */
 void  view_close(const char *p);
+#ifdef __linux__
+int   view_try(int (*f)(void *), void *arg, int *r);       /* runs f, which reads such memory. 0 = it touched a damaged piece */
+#endif
 
 /* ---------- the vault ---------- */
 typedef struct { u64 off, len; } Ext;                      /* a stretch of a single-file vault */

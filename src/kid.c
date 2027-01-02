@@ -1,4 +1,4 @@
-/* The helper that opens untrusted files. It runs in a Windows AppContainer: no files, no network, no windows, no other programs, limited memory.
+/* The helper that opens untrusted files. It runs in a Windows AppContainer, or on Linux behind a system call filter (../linux/jail.h): no files, no network, no windows, no other programs, limited memory.
    All it has are two pipes to BLCIT. It unlocks, unpacks, decodes pictures and turns Excel and JSON files into plain tables. */
 #define COBJMACROS
 #include "bbmsg.h"
@@ -6,8 +6,17 @@
 #include "json.h"
 #include "xlsx.h"
 #include <bcrypt.h>
+#ifdef __linux__
+#include "../linux/jail.h"
+#include <dlfcn.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <locale.h>
+#include <openssl/crypto.h>
+#include <time.h>
+#else
 #include <initguid.h>
 #include <wincodec.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -93,8 +102,14 @@ static int ssl_kdf(int how, const u8 *pw, ULONG n, const u8 *salt, u8 o[48]) {
     for (ULONG have = 0; have < 48;) { const void *p[3] = { d, pw, salt }; ULONG l[3] = { have ? hl : 0, n, 8 }; if (!hashes(how == 3 ? BCRYPT_SHA256_ALGORITHM : BCRYPT_MD5_ALGORITHM, p, l, 3, d, hl)) return 0; ULONG c = 48 - have < hl ? 48 - have : hl; memcpy(o + have, d, c); have += c; }
     return 1;
 }
+#ifdef __linux__
+BCRYPT_ALG_HANDLE aes_cbc(void);                             /* linux/crypt.c */
+#endif
 static BCRYPT_KEY_HANDLE aes(const wchar_t *mode, ULONG ml, const u8 *key, ULONG n) {
     static BCRYPT_ALG_HANDLE a[2]; int g = !wcscmp(mode, BCRYPT_CHAIN_MODE_GCM); BCRYPT_KEY_HANDLE k = NULL;
+#ifdef __linux__
+    if (!g) a[0] = aes_cbc();
+#endif
     if (!a[g] && (BCryptOpenAlgorithmProvider(&a[g], BCRYPT_AES_ALGORITHM, NULL, 0) || BCryptSetProperty(a[g], BCRYPT_CHAINING_MODE, (u8 *)mode, ml, 0))) return NULL;
     return BCryptGenerateSymmetricKey(a[g], &k, NULL, 0, (u8 *)key, n, 0) ? NULL : k;
 }
@@ -156,17 +171,24 @@ static u32 bnit(void) {
     }
 }
 
-/* ---------- archives: Windows' own code reads them ---------- */
+/* ---------- archives: Windows' own code reads them, which is libarchive, and on Linux libarchive itself ---------- */
 typedef struct archive A; typedef struct archive_entry AE; typedef intptr_t (*RdCb)(A *, void *, const void **); typedef int64_t (*SkCb)(A *, void *, int64_t, int); typedef int64_t (*SpCb)(A *, void *, int64_t);
 static A *(*a_new)(void); static int (*a_free)(A *), (*a_next)(A *, AE **), (*a_open)(A *, void *, void *, RdCb, SpCb, void *), (*a_seek)(A *, SkCb), (*a_pass)(A *, const char *), (*a_format)(A *), (*a_code)(A *, int), (*a_errno)(A *), (*e_enc)(AE *), (*e_hassize)(AE *);
 static intptr_t (*a_data)(A *, void *, size_t); static const char *(*a_err)(A *), *(*e_name)(AE *), *(*e_hard)(AE *); static const wchar_t *(*e_namew)(AE *); static int64_t (*e_size)(AE *), (*e_mtime)(AE *); static unsigned short (*e_type)(AE *); static HMODULE lib;
 static int load(void) {
     if (lib) return a_new != NULL;
+#ifdef __linux__
+#define GetProcAddress dlsym
+#define WIDE "archive_entry_pathname_utf8"                   /* wide characters have another size in that library */
+    if (!(lib = dlopen("libarchive.so.13", RTLD_NOW | RTLD_LOCAL))) return 0;
+#else
+#define WIDE "archive_entry_pathname_w"
     if (!(lib = LoadLibraryExW(L"archiveint.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32))) return 0;
+#endif
 #define G(v, n) (*(FARPROC *)&v = GetProcAddress(lib, n))
     return G(a_free, "archive_read_free") && G(a_next, "archive_read_next_header") && G(a_open, "archive_read_open2") && G(a_seek, "archive_read_set_seek_callback") && G(a_pass, "archive_read_add_passphrase") && G(a_format, "archive_format") && G(a_code, "archive_filter_code")
         && G(a_errno, "archive_errno") && G(e_enc, "archive_entry_is_encrypted") && G(e_hassize, "archive_entry_size_is_set") && G(a_data, "archive_read_data") && G(a_err, "archive_error_string") && G(e_name, "archive_entry_pathname") && G(e_hard, "archive_entry_hardlink")
-        && G(e_namew, "archive_entry_pathname_w") && G(e_size, "archive_entry_size") && G(e_mtime, "archive_entry_mtime") && G(e_type, "archive_entry_filetype") && G(a_new, "archive_read_new");
+        && G(e_namew, WIDE) && G(e_size, "archive_entry_size") && G(e_mtime, "archive_entry_mtime") && G(e_type, "archive_entry_filetype") && G(a_new, "archive_read_new");
 }
 static u64 apos; static Gz *agz; static int abad; static u8 abuf[256 << 10], obuf[256 << 10];
 static int gz_src(void *c, u8 *b, u32 n) { (void)c; u64 left = src_size() - apos; if (n > left) n = (u32)left; if (n && !src_read(apos, b, n)) { abad = B_READ; return -1; } apos += n; return (int)n; }
@@ -189,7 +211,11 @@ static u32 why(A *a) {
     return strstr(e, "memory") ? B_NOMEM : B_DAMAGED;
 }
 static void name_of(AE *e, wchar_t *o, int cap) {
+#ifdef __linux__
+    const char *w = (const char *)e_namew(e); if (w && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, w, -1, o, cap)) return;
+#else
     const wchar_t *w = e_namew(e); if (w) { lstrcpynW(o, w, cap); return; }
+#endif
     const char *s = e_name(e); int n = s ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, o, cap) : 0; if (s && !n) n = MultiByteToWideChar(437, 0, s, -1, o, cap); if (!n) o[0] = 0;
 }
 
@@ -265,6 +291,44 @@ static u32 open_any(void) {
 }
 
 /* ---------- pictures ---------- */
+#ifdef __linux__
+static void psize(GdkPixbufLoader *l, int w, int h, gpointer big) { if (w < 1 || h < 1 || (u64)w * (u64)h > 250000000ull) { *(int *)big = 1; gdk_pixbuf_loader_set_size(l, 1, 1); } }
+/* The library would ask the system's list of file types, which cannot be read from here. */
+static const char *ptype(const u8 *b, u64 n) {
+    static const struct { const char *t, *m; int at, n; } k[] = { { "png", "\x89PNG", 0, 4 }, { "jpeg", "\xFF\xD8\xFF", 0, 3 }, { "gif", "GIF8", 0, 4 }, { "bmp", "BM", 0, 2 }, { "tiff", "II*\0", 0, 4 }, { "tiff", "MM\0*", 0, 4 }, { "ico", "\0\0\1\0", 0, 4 }, { "webp", "WEBP", 8, 4 }, { "heif/avif", "ftyphe", 4, 6 }, { "heif/avif", "ftypmif1", 4, 8 }, { "heif/avif", "ftypmsf1", 4, 8 }, { "heif/avif", "ftypavi", 4, 7 } };
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) if (n >= (u64)(k[i].at + k[i].n) && !memcmp(b + k[i].at, k[i].m, (size_t)k[i].n)) return k[i].t;
+    return NULL;
+}
+/* The biggest picture of an icon is often a PNG, which the library's icon reader does not know. Returns where it is. */
+static const u8 *icon_png(const u8 *b, u64 n, u64 *len) {
+    if (n < 6) return NULL;
+    u32 k = b[4] | b[5] << 8, best = 0; const u8 *o = NULL; for (u32 i = 0; i < k && 6 + (u64)(i + 1) * 16 <= n; i++) { const u8 *e = b + 6 + i * 16; u32 w = (e[0] ? e[0] : 256u) * (e[1] ? e[1] : 256u), z = e[8] | e[9] << 8 | e[10] << 16 | (u32)e[11] << 24, at = e[12] | e[13] << 8 | e[14] << 16 | (u32)e[15] << 24; if (w <= best || (u64)at + z > n || z < 8) continue; best = w; o = memcmp(b + at, "\x89PNG", 4) ? NULL : b + at; if (o) *len = z; }
+    return o;
+}
+static u32 picture(void) {
+    int big = 0; u8 *b, *row; if (gdk_pixbuf_major_version > 2 || gdk_pixbuf_minor_version > 42) return B_UNSUP;      /* newer ones start helpers of their own, which is not possible here */
+    if (!cmd.size || cmd.size > (512u << 20)) return B_UNSUP;
+    if (!(b = malloc((size_t)cmd.size))) return B_NOMEM;
+    if (!src_read(0, b, (size_t)cmd.size)) return B_READ;
+    const char *t = ptype(b, cmd.size); const u8 *from = b, *ip; u64 len = cmd.size, il; if (t && !strcmp(t, "ico") && (ip = icon_png(b, len, &il))) { t = "png"; from = ip; len = il; } GdkPixbufLoader *l = t ? gdk_pixbuf_loader_new_with_type(t, NULL) : NULL; if (!l) return B_DAMAGED;
+    g_signal_connect(l, "size-prepared", G_CALLBACK(psize), &big); int ok = gdk_pixbuf_loader_write(l, from, (gsize)len, NULL); ok &= gdk_pixbuf_loader_close(l, NULL); free(b);
+    GdkPixbuf *p = ok && !big ? gdk_pixbuf_loader_get_pixbuf(l) : NULL; if (!p || !(p = gdk_pixbuf_apply_embedded_orientation(p))) return B_DAMAGED;
+    u32 x = (u32)gdk_pixbuf_get_width(p), y = (u32)gdk_pixbuf_get_height(p), n = (u32)gdk_pixbuf_get_n_channels(p), step = (u32)gdk_pixbuf_get_rowstride(p); const u8 *s = gdk_pixbuf_read_pixels(p); if (!(row = malloc((size_t)x * 4))) return B_NOMEM;
+    Pic h = { x, y }; say(M_PICTURE, &h, sizeof h, NULL, 0);
+    for (u32 j = 0; j < y; j++) { const u8 *q = s + (size_t)j * step; for (u32 i = 0; i < x; i++, q += n) { u32 a = n == 4 ? q[3] : 255; u8 *o = row + i * 4; o[0] = (u8)((q[2] * a + 127) / 255); o[1] = (u8)((q[1] * a + 127) / 255); o[2] = (u8)((q[0] * a + 127) / 255); o[3] = (u8)a; } send_data(row, (size_t)x * 4); }
+    return B_OK;
+}
+/* Everything that is read from the disk is read now, because afterwards nothing can be. */
+static void prepare(void) {
+    static const char *const types[] = { "png", "jpeg", "gif", "bmp", "tiff", "ico", "webp", "heif/avif" }; u8 o[64], k[32] = {0}; BCRYPT_KEY_HANDLE q; ULONG g; const void *p[1] = { k }; ULONG n[1] = { 32 }; static const wchar_t *const h[] = { BCRYPT_MD5_ALGORITHM, BCRYPT_SHA1_ALGORITHM, BCRYPT_SHA256_ALGORITHM, BCRYPT_SHA512_ALGORITHM }; static const ULONG hl[] = { 16, 20, 32, 64 };
+    setlocale(LC_ALL, "C.UTF-8"); tzset(); time_t t = 0; struct tm m; localtime_r(&t, &m); load();
+    OPENSSL_init_crypto(OPENSSL_INIT_LOAD_CONFIG, NULL); for (int i = 0; i < 4; i++) hashes(h[i], p, n, 1, o, hl[i]); pbkdf(BCRYPT_SHA256_ALGORITHM, k, 8, k, 1, o, 48); pbkdf(BCRYPT_SHA512_ALGORITHM, k, 8, k, 1, o, 64);
+    for (ULONG l = 32; l >= 16; l -= 8) if ((q = aes(BCRYPT_CHAIN_MODE_CBC, sizeof BCRYPT_CHAIN_MODE_CBC, k, l))) { BCryptDecrypt(q, k, 16, NULL, k, 16, o, 16, &g, 0); BCryptDestroyKey(q); }
+    if ((q = aes(BCRYPT_CHAIN_MODE_GCM, sizeof BCRYPT_CHAIN_MODE_GCM, k, 32))) BCryptDestroyKey(q);
+    for (size_t i = 0; i < sizeof types / sizeof *types; i++) { GdkPixbufLoader *l = gdk_pixbuf_loader_new_with_type(types[i], NULL); if (l) { gdk_pixbuf_loader_close(l, NULL); g_object_unref(l); } }
+    void *heif = dlopen("libheif.so.1", RTLD_NOW | RTLD_NOLOAD); if (heif) { void *(*f)(void *) = (void *(*)(void *))dlsym(heif, "heif_init"); if (f) f(NULL); }      /* its decoders are files too */
+}
+#else
 static u32 picture(void) {
     HMODULE w = LoadLibraryExW(L"windowscodecs.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32); HRESULT (WINAPI *mk)(UINT, IWICImagingFactory **) = w ? (HRESULT (WINAPI *)(UINT, IWICImagingFactory **))GetProcAddress(w, "WICCreateImagingFactory_Proxy") : NULL;
     IWICImagingFactory *k = NULL; IWICStream *s = NULL; IWICBitmapDecoder *d = NULL; IWICBitmapFrameDecode *f = NULL; IWICMetadataQueryReader *q = NULL; IWICFormatConverter *c = NULL; IWICBitmapFlipRotator *t = NULL; IWICBitmapSource *src; UINT x = 0, y = 0; int turn = 0; u32 res = B_DAMAGED; u8 *b, *row = NULL;
@@ -287,6 +351,8 @@ out:
     free(row); return res;                                   /* the process ends after a picture, which frees the rest */
 }
 
+#endif
+
 /* ---------- tables: the usual Excel and JSON readers, with everything they touch kept in memory or sent on ---------- */
 struct File { LONG refs; int src, sent; u64 size; u8 *b; size_t cap; };
 struct Io { File *f; };
@@ -308,6 +374,9 @@ int io_read(Io *o, u64 off, void *p, size_t n) {
     EnterCriticalSection(&one); int ok = src_read(off, p, n); LeaveCriticalSection(&one); return ok;
 }
 const char *view_open(File *f) { char *p = f->size && f->size < (1ull << 30) ? VirtualAlloc(NULL, (size_t)f->size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : NULL; if (!p) return NULL; Io o = { f }; if (!io_read(&o, 0, p, (size_t)f->size)) { VirtualFree(p, 0, MEM_RELEASE); return NULL; } return p; }
+#ifdef __linux__
+int view_try(int (*f)(void *), void *arg, int *r) { *r = f(arg); return 1; }        /* all of it is in memory already */
+#endif
 void view_close(const char *p) { if (p) VirtualFree((void *)p, 0, MEM_RELEASE); }
 Csv *csv_begin(File *f, int header, Prog *pr) { Csv *c = calloc(1, sizeof *c); (void)pr; if (!c) return NULL; c->file = f; c->header = header; f->sent = 1; if (f->size) send_data(f->b, (size_t)f->size); return c; }
 int csv_add_block(Csv *c, u64 off) { (void)c; (void)off; return 1; }
@@ -344,6 +413,9 @@ static u32 tables_run(Prog *pr) {
 }
 
 int main(void) {
+#ifdef __linux__
+    jail_early(); prepare(); jail();
+#endif
     in = GetStdHandle(STD_INPUT_HANDLE); out = GetStdHandle(STD_OUTPUT_HANDLE); InitializeCriticalSection(&talk); InitializeCriticalSection(&one);
     for (;;) {
         DWORD k; u8 *p = (u8 *)&cmd; size_t n = 0; while (n < sizeof cmd) { if (!ReadFile(in, p + n, (DWORD)(sizeof cmd - n), &k, NULL) || !k) return 0; n += k; }

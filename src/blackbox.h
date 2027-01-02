@@ -20,6 +20,10 @@ const wchar_t *bb_why(u32 code);
 void bb_quit(void);                                          /* when the app closes */
 /* Asks this PC's virus scanner. 1 = clean, 0 = harmful, -1 = could not be checked */
 int bb_scan(File *f, const wchar_t *name, Prog *pr);
+#ifdef __linux__
+int bb_scanner(void);                                        /* 1 = there is one. Windows always has one, Linux often does not */
+extern char bb_clam[];                                       /* tests only: where to find it */
+#endif
 int bb_can_run(const wchar_t *name);                        /* 1 = a program, script or document with macros */
 /* for zip.c */
 Peek *peek_with(File *f, const wchar_t *name, BoxHow *how, Prog *pr);                            /* opens one layer of a compressed file in the vault */

@@ -105,7 +105,6 @@ static void t_scratch(void) {                                            /* read
 #endif
     io_close(io); file_free(f);
 }
-#ifndef __linux__
 static void t_view(Vault *v) {                                           /* 300 MB through a 256 MB window, from several places */
     Wr *w = wr_new(v); u32 *b = malloc(1 << 20); u8 id[16]; int ok = 1; for (u32 i = 0; i < 300; i++) { for (u32 k = 0; k < 262144; k++) b[k] = i * 262144 + k; ok &= wr_add(w, b, 1 << 20); }
     ok &= wr_done(w, L"big.bin", 0, NULL, 1, id); OK(ok); File *f = vault_file(v, id); const u32 *p = (const u32 *)view_open(f); OK(p != NULL);
@@ -129,7 +128,6 @@ static void t_deflate(void) {
     }
     free(a);
 }
-#endif
 static int cell(Csv *c, u32 row, int col, const char *want) {
     Block *b = block_load(c, c->h, row / 64); const char *p, *t = ""; u32 n = 0, m; Field f; Buf s = {0}; int ok = 0; if (b && row_of_block(c, b, row % 64, &p, &n)) { const char *e = p + n; for (int i = 0; next_field(c, &p, e, &f); i++) if (i == col) { t = field_text(&f, &s, &m); ok = m == strlen(want) && !memcmp(t, want, m); if (!ok) printf("  got \"%.*s\"\n", (int)m, t); } } block_free(b); free(s.b); return ok;
 }
@@ -140,18 +138,15 @@ static void t_tables(Vault *v) {
     Cond k; u64 *bits = NULL, cnt = 0; cond_set(&k, 1, OP_CONTAINS, "\"77\"", 4); OK(csv_filter(c, &k, 1, 0, &pr, &bits, &cnt) && cnt == 200); SortInfo si; u32 *o = csv_sort(c, bits, cnt, 2, 1, &pr, &si); OK(o && si.numeric); Totals t; OK(csv_totals(c, NULL, 0, &pr, &t) && t.sum == (double)rows * (rows - 1) / 2);
     Wr *w = wr_new(v); OK(csv_export(c, bits, o, cnt, 1, w, &pr) && wr_done(w, L"rows.csv", 0, NULL, 1, id2)); csv_close(c); f = vault_file(v, id2); c = csv_open(f, 0, 1, 1, &pr); file_free(f); OK(c && csv_index(c, &pr) && c->nrows == 201 && cell(c, 0, 2, "score")); csv_close(c); free(bits); free(o);
     f = vault_file(v, id); c = csv_open(f, 1, 0, 0, &pr); file_free(f); OK(c && csv_index(c, &pr) && c->nrows == (u64)rows + 1 && c->ncols == 1 && cell(c, 1, 0, "0,\"n, \"\"0\"\"\",0")); csv_close(c);      /* plain lines */
-#ifndef __linux__
     n = sprintf(b, "{\"info\":1,\"people\":["); for (int i = 0; i < 50000; i++) n += sprintf(b + n, "%s{\"id\":%d,\"at\":{\"city\":\"Kisumu %d\"}}", i ? "," : "", i, i); n += sprintf(b + n, "]}");
     OK(put_item(v, L"p.json", b, n, id)); f = vault_file(v, id); Json *j = json_open(f, L"p.json", &pr); file_free(f); OK(j && json_count(j) == 2); if (j) { c = json_begin(j, &pr); OK(c && json_load(j, json_default(j), c, &pr) && c->nrows == 50001 && cell(c, 0, 1, "at.city") && cell(c, 40001, 1, "Kisumu 40000")); csv_close(c); json_close(j); }
     static const wchar_t u16[] = L"\xFEFF[{\"a\":\"caf\u00e9\"},{\"a\":\"x\"}]"; OK(put_item(v, L"u.json", u16, sizeof u16 - 2, id)); f = vault_file(v, id); j = json_open(f, L"u.json", &pr); file_free(f); OK(j != NULL); if (j) { c = json_begin(j, &pr); OK(c && json_load(j, 0, c, &pr) && cell(c, 1, 0, "caf\xC3\xA9")); csv_close(c); json_close(j); }
-#endif
     OK(!pr.failed); if (pr.failed) printf("  %ls\n", pr.err); free(b);
 }
 static void t_excel(Vault *v) {                                          /* x.xlsx is made by tests/make.py */
     Source s; Prog pr = {0}; OK(vault_import(v, at(L"x.xlsx"), L"x.xlsx", &s, &pr)); source_close(&s); File *f = vault_file(v, s.id); OK(xlsx_probe(f) == 1); Xlsx *x = xlsx_open(f, &pr); file_free(f); OK(x && xlsx_count(x) == 1); if (!x) return;
     Csv *t = xlsx_begin(x, 1, &pr); OK(t && xlsx_load(x, 0, t, &pr) && t->nrows == 3 && cell(t, 1, 0, "Achieng") && cell(t, 2, 1, "42.5")); csv_close(t); xlsx_close(x);
 }
-#ifndef __linux__
 /* Files made by Python (tests/make.py) are read here, and a zip made here is checked by Python. */
 static int inside(Peek *a, const wchar_t *name, const void *b, size_t n) {      /* one file inside, unpacked and compared */
     Prog pr = {0}; int i = 0; while (i < peek_count(a) && wcscmp(peek_item(a, i)->name, name)) i++; if (i == peek_count(a) || peek_item(a, i)->size != n) return 0;
@@ -196,7 +191,6 @@ static void t_archives(Vault *v) {
     File *f = vault_file(v, id[9]); OK(xlsx_probe(f) == 1); Xlsx *x = xlsx_open(f, &pr); file_free(f); OK(x && xlsx_count(x) == 1); if (x) { Csv *t = xlsx_begin(x, 1, &pr); OK(t && xlsx_load(x, 0, t, &pr) && t->nrows == 3 && cell(t, 1, 0, "Achieng") && cell(t, 2, 1, "42.5")); csv_close(t); xlsx_close(x); }
     free(big);
 }
-#endif
 /* ---------- single-file vaults ---------- */
 static const char *PW = "correct horse";
 static u8 lastRec[20];
@@ -353,6 +347,7 @@ static void bench(double gb) {
     Cond k; u64 *bits = NULL, cnt = 0; cond_set(&k, -1, OP_CONTAINS, "customer 77777", 14); t = secs(); OK(csv_filter(c, &k, 1, 0, &pr, &bits, &cnt) && cnt); peak("search all columns", t); free(bits);
     SortInfo si; t = secs(); u32 *o = csv_sort(c, NULL, row, 3, 0, &pr, &si); OK(o && si.numeric); peak("sort by a number", t); if (pr.failed) printf("  %ls\n", pr.err); free(o); csv_close(c); vault_close(v); free(b);
 }
+#endif
 /* ---------- the Black Box ---------- */
 static Peek *bx(const wchar_t *n, const char *pass, BoxHow *h, Prog *p) { memset(p, 0, sizeof *p); h->pass = pass; h->deep = 1; return bb_open(NULL, at(n), n, h, p); }
 static int where(Peek *a, const wchar_t *n) { for (int i = 0; a && i < peek_count(a); i++) if (!wcscmp(peek_item(a, i)->name, n)) return i; return -1; }
@@ -407,11 +402,39 @@ static void t_blackbox(void) {
 }
 /* a helper that has been taken over tries to reach files, programs, the network, the registry and BLCIT itself */
 static void t_escape(void) {
+#ifdef __linux__
+    int s = socket(AF_INET, SOCK_STREAM, 0), tries = 19; struct sockaddr_in me = { .sin_family = AF_INET }; socklen_t l = sizeof me; me.sin_addr.s_addr = htonl(INADDR_LOOPBACK); bind(s, (struct sockaddr *)&me, l); listen(s, 5); getsockname(s, (struct sockaddr *)&me, &l);
+    char pass[1100], rep[4001] = "", *dir = realpath(w_unpath(root), NULL); Prog p = {0}; snprintf(pass, sizeof pass, "%d|%s/big.txt|%s|%d", getpid(), dir, dir, ntohs(me.sin_port)); free(dir);
+#else
+    int tries = 13;
     WSADATA ws; WSAStartup(0x202, &ws); SOCKET s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in me = { AF_INET }; int l = sizeof me; me.sin_addr.s_addr = htonl(INADDR_LOOPBACK); bind(s, (struct sockaddr *)&me, l); listen(s, 5); getsockname(s, (struct sockaddr *)&me, &l);
     wchar_t dir[1000], *q; char pass[1100], rep[4001] = ""; Prog p = {0}; GetFullPathNameW(at(L"x"), 1000, dir, &q); q[-1] = 0; sprintf(pass, "%lu|%ls\\big.txt|%ls|%d", GetCurrentProcessId(), dir, dir, ntohs(me.sin_port));
+#endif
     BoxHow h = { .pass = pass }; wcscpy(wcsrchr(bb_exe, '\\') + 1, L"escape.exe"); Peek *a = bb_open(NULL, at(L"text.bin"), L"text.bin", &h, &p); OK(a != NULL); File *f = a ? peek_read(a, 0, &p) : NULL; Io *io = f ? io_open(f) : NULL;
-    if (io && file_size(f) < 4000) io_read(io, 0, rep, (size_t)file_size(f)); io_close(io); file_free(f); peek_free(a); printf("  %s\n", rep); int no = 0; for (char *z = rep; (z = strstr(z, "=no;")); z++) no++; OK(no == 13 && !strstr(rep, "WORKED")); OK(!there(at(L"escaped.txt"))); closesocket(s);
+    if (io && file_size(f) < 4000) io_read(io, 0, rep, (size_t)file_size(f)); io_close(io); file_free(f); peek_free(a); printf("  %s\n", rep); int no = 0; for (char *z = rep; (z = strstr(z, "=no;")); z++) no++; OK(no == tries && !strstr(rep, "WORKED")); OK(!there(at(L"escaped.txt"))); 
+#ifdef __linux__
+    OK(there(at(L"big.txt"))); close(s);
+#else
+    closesocket(s);
+#endif
 }
+#ifdef __linux__
+/* a stand-in for ClamAV's service. It knows one signature, refuses more than 25 MB at once as the real one does, and says "ERROR" to data that starts with an E */
+static int get_all(int s, void *b, size_t n) { u8 *p = b; while (n) { ssize_t k = recv(s, p, n, 0); if (k <= 0) return 0; p += k; n -= (size_t)k; } return 1; }
+static void *clam(void *a) {
+    int l = *(int *)a, s; static u8 b[26 << 20]; while ((s = accept(l, NULL, NULL)) >= 0) {
+        char c[11] = ""; size_t i = 0; while (i < 10 && recv(s, c + i, 1, 0) == 1 && c[i]) i++; const char *r = "PONG"; if (!strcmp(c, "zINSTREAM")) { size_t n = 0; u8 h[4]; u32 k; r = "stream: OK"; while (get_all(s, h, 4) && (k = (u32)h[0] << 24 | (u32)h[1] << 16 | (u32)h[2] << 8 | h[3])) { if (n + k > 25u << 20) { r = "INSTREAM size limit exceeded. ERROR"; break; } if (!get_all(s, b + n, k)) break; n += k; } if (memmem(b, n, "BAD-SIGNATURE", 13)) r = "stream: Test.Virus FOUND"; else if (n && b[0] == 'E') r = "stream: Can't read ERROR"; }
+        send(s, r, strlen(r) + 1, MSG_NOSIGNAL); close(s);
+    }
+    return NULL;
+}
+static void t_scanner(void) {
+    enum { M = 1 << 20 }; struct sockaddr_un a = { .sun_family = AF_UNIX }; strcpy(a.sun_path, "/tmp/blcit-test-XXXXXX"); OK(mkdtemp(a.sun_path) != NULL); char dir[40]; strcpy(dir, a.sun_path); strcat(a.sun_path, "/c"); strcpy(bb_clam, a.sun_path); Prog p = {0}; File *f = temp_new(); file_add(f, "hello", 5); OK(!bb_scanner() && bb_scan(f, L"a.txt", &p) == -1);      /* nobody there */
+    int s = socket(AF_UNIX, SOCK_STREAM, 0); pthread_t t; OK(!bind(s, (struct sockaddr *)&a, sizeof a) && !listen(s, 5)); pthread_create(&t, NULL, clam, &s); OK(bb_scanner() && bb_scan(f, L"a.txt", &p) == 1); file_free(f); f = temp_new(); file_add(f, "ERR", 3); OK(bb_scan(f, L"a.txt", &p) == -1); file_free(f); f = temp_new(); file_add(f, "xBAD-SIGNATUREx", 15); OK(bb_scan(f, L"a.txt", &p) == 0); file_free(f);
+    u8 *b = calloc(1, 45 * M); static const int at[] = { 20 * M - 6, 39 * M - 6, 45 * M - 13 }; f = temp_new(); file_add(f, b, 45 * M); OK(bb_scan(f, L"a", &p) == 1); file_free(f); for (int i = 0; i < 3; i++) { memcpy(b + at[i], "BAD-SIGNATURE", 13); f = temp_new(); file_add(f, b, 45 * M); OK(bb_scan(f, L"a", &p) == 0); file_free(f); memset(b + at[i], 0, 13); }      /* also across the places where a big file is cut */
+    free(b); shutdown(s, SHUT_RDWR); close(s); pthread_join(t, NULL); unlink(a.sun_path); rmdir(dir); bb_clam[0] = 0;
+}
+#endif
 /* damaged files: an error or a wrong file, never a crash of this side, and nothing damaged passed off as good for .gz */
 static void t_damage(int part) {
     static const wchar_t *n[] = { L"ssl.bin", L"bnlock.bin", L"mixed.bin", L"t.7z", L"t.tar.xz", L"t.rar", L"a.zip", L"deep.bin" }; int opened = 0, tried = 0; seed = 77 + part;
@@ -423,7 +446,6 @@ static void t_damage(int part) {
     }
     printf("  %d damaged files tried, %d still gave something\n", tried, opened);
 }
-#endif
 /* ---------- bugs fixed in 2.2.1 ---------- */
 static u8 fxId[16]; static Vault *fxV; static int fxArmed, fxOk;
 static void fx_tap(int op, u64 off, const void *p, size_t n) { (void)off; (void)p; if (fxArmed && !op && n > 65000) { fxArmed = 0; fxOk = edit(fxV, fxId, "third"); } }      /* saves a file while a backup is busy with another one */
@@ -453,7 +475,9 @@ static void t_fixes(void) {
     OK(has(fxV, L"one", "1") && has(fxV, L"two", "2")); vault_close(fxV); fxV = re(L"fxdir"); OK(count(fxV) == 2 && has(fxV, L"one", "1")); OK(vault_delete(fxV, (const u8 (*)[16])id, 1) && count(fxV) == 1); vault_close(fxV); free(b);
 }
 int wmain(int ac, wchar_t **av) {
-#ifndef __linux__
+#ifdef __linux__
+    { char me[1000] = ""; if (readlink("/proc/self/exe", me, 999) > 0) w_path(me, bb_exe, 1100); wcscpy(wcsrchr(bb_exe, '\\') + 1, L"blcit-box"); }
+#else
     GetModuleFileNameW(NULL, bb_exe, 1000); wcscpy(wcsrchr(bb_exe, '\\') + 1, L"kid.exe");
 #endif
     setvbuf(stdout, NULL, _IONBF, 0); crypto_init(); lstrcpynW(root, ac > 1 ? av[1] : L".", 600);
@@ -465,17 +489,16 @@ int wmain(int ac, wchar_t **av) {
     /* each part stands alone, so build.bat runs them side by side */
     const wchar_t *part = ac > 2 ? av[2] : L"";
 #define PART(n) (!part[0] || !wcscmp(part, n))
-#ifndef __linux__
     if (PART(L"blackbox")) t_blackbox();
     if (PART(L"escape")) t_escape();
+#ifdef __linux__
+    if (PART(L"scanner")) t_scanner();
+#endif
     for (int i = 0; i < 5; i++) { wchar_t n[10]; swprintf(n, 10, L"torn%d", i); if (PART(n)) t_torn(i); }
     if (part[0] && !wcsncmp(part, L"hurt", 4)) t_damage(part[4]);
-#endif
     if (PART(L"basics")) { t_crypto(); t_names(); t_scratch(); }
     if (PART(L"vault")) t_vault();
-#ifndef __linux__
     if (PART(L"deflate")) t_deflate();
-#endif
     if (PART(L"box")) t_box();
     if (PART(L"fixes")) t_fixes();
     if (PART(L"merge")) t_merge();
@@ -483,11 +506,7 @@ int wmain(int ac, wchar_t **av) {
     if (PART(L"limit")) t_limit();
     if (PART(L"tries")) t_tries();
     for (int i = 1; i < 5; i++) { wchar_t n[10]; swprintf(n, 10, L"crash%d", i); if (PART(n)) t_crash(i); }
-    static const struct { const wchar_t *n; void (*f)(Vault *); } P[] = { { L"tables", t_tables }, { L"excel", t_excel },
-#ifndef __linux__
-        { L"view", t_view }, { L"archives", t_archives },
-#endif
-    };
+    static const struct { const wchar_t *n; void (*f)(Vault *); } P[] = { { L"tables", t_tables }, { L"excel", t_excel }, { L"view", t_view }, { L"archives", t_archives } };
     for (int i = 0; i < (int)(sizeof P / sizeof *P); i++) if (PART(P[i].n)) { u8 a[20]; Vault *v; wchar_t d[40]; rnd(a, 20); swprintf(d, 40, L"v-%ls", P[i].n); OK(vault_create(at(d), "correct horse", a, a, &v) == V_OK); if (v) { P[i].f(v); vault_close(v); }
         lstrcatW(d, L".blcit"); OK(vault_make(at(d), L"Test", a, "correct horse", a, a, &v) == V_OK); if (v) { P[i].f(v); vault_close(v); } }
     printf("%ls: %d checks, %d failed\n", part[0] ? part : L"all", all, bad); return bad != 0;

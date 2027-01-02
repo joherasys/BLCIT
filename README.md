@@ -10,7 +10,7 @@ A vault is one file. Copy it to another computer that has BLCIT and it opens the
 
 Get `BLCIT2.exe` from the [latest release](https://github.com/joherasys/BLCIT/releases/latest) and run it. There is nothing to install. It needs 64-bit Windows 10 (version 2004 or later) or Windows 11.
 
-**Linux:** get the `.deb` from [BLCIT for Linux 1.0.0](https://github.com/joherasys/BLCIT/releases/tag/linux-v1.0.0) and run `sudo apt install ./blcit_1.0.0_amd64.deb`. It needs Ubuntu 22.04, Debian 12, Linux Mint 21 or newer. [Moving your vault from Windows to Linux](linux/MOVING.md) has the steps. The rest of this page is about the Windows app; [linux/README.md](linux/README.md) says what differs.
+**Linux:** get the `.deb` from [BLCIT for Linux 1.1.0](https://github.com/joherasys/BLCIT/releases/tag/linux-v1.1.0) and run `sudo apt install ./blcit_1.1.0_amd64.deb`. It needs Ubuntu 22.04, Debian 12, Linux Mint 21 or newer. [Moving your vault from Windows to Linux](linux/MOVING.md) has the steps. It does what the Windows app does. This page describes the Windows app; [linux/README.md](linux/README.md) says what differs.
 
 The app is not code-signed, so Windows may show a warning the first time you run it.
 

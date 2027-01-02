@@ -130,6 +130,8 @@ static FILETIME ft_of(struct timespec t) { uint64_t v = (uint64_t)((int64_t)t.tv
 void GetSystemTimeAsFileTime(FILETIME *f) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); *f = ft_of(t); }
 ULONGLONG GetTickCount64(void) { struct timespec t; clock_gettime(CLOCK_BOOTTIME, &t); return (ULONGLONG)t.tv_sec * 1000 + (ULONGLONG)t.tv_nsec / 1000000; }
 void Sleep(DWORD ms) { usleep(ms * 1000); }
+BOOL FileTimeToLocalFileTime(const FILETIME *f, FILETIME *o) { uint64_t v = (uint64_t)f->dwHighDateTime << 32 | f->dwLowDateTime; time_t s = (time_t)((int64_t)(v / 10000000) - 11644473600ll); struct tm t; if (!localtime_r(&s, &t)) return FALSE; v += (uint64_t)((int64_t)t.tm_gmtoff * 10000000); *o = (FILETIME){ (DWORD)v, (DWORD)(v >> 32) }; return TRUE; }
+BOOL FileTimeToDosDateTime(const FILETIME *f, WORD *d, WORD *o) { uint64_t v = (uint64_t)f->dwHighDateTime << 32 | f->dwLowDateTime; time_t s = (time_t)((int64_t)(v / 10000000) - 11644473600ll); struct tm t; if (!gmtime_r(&s, &t) || t.tm_year < 80 || t.tm_year > 207) return FALSE; *d = (WORD)((t.tm_year - 80) << 9 | (t.tm_mon + 1) << 5 | t.tm_mday); *o = (WORD)(t.tm_hour << 11 | t.tm_min << 5 | t.tm_sec / 2); return TRUE; }
 
 /* ---------- files ---------- */
 static HANDLE obj(int kind) { HANDLE h = calloc(1, sizeof *h); if (h) { h->kind = kind; h->fd = -1; } return h; }
@@ -139,6 +141,7 @@ static void sync_parent(const char *path) {
 static int parent_writable(const char *path) { char *p = strdup(path), *s = p ? strrchr(p, '/') : NULL; int ok = 1; if (s) { s[s == p] = 0; ok = !access(p, W_OK); } free(p); return ok; }
 /* Is the file we hold still the one under that name? */
 static int still(int fd, const char *path) { struct stat a, b; return !fstat(fd, &a) && !lstat(path, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev; }
+HANDLE w_fd(int fd) { HANDLE h = obj(O_FILE); if (h) h->fd = fd; return h; }
 /* Windows' sharing rules become a lock on the whole file: a holder that shares nothing keeps every other BLCIT out. */
 HANDLE CreateFileW(const wchar_t *wp, DWORD access_, DWORD share, void *sa, DWORD how, DWORD flags, HANDLE t) {
     (void)sa; (void)t; char *p = w_unpath(wp); HANDLE h = p ? obj(O_FILE) : NULL; struct stat st; int wr = (access_ & GENERIC_WRITE) != 0, rd = (access_ & GENERIC_READ) != 0;
@@ -262,7 +265,7 @@ void *VirtualAlloc(void *at, size_t n, DWORD type, DWORD prot) {
 BOOL VirtualFree(void *p, size_t n, DWORD type) { (void)n; (void)type; char *q = (char *)p - PG; return !munmap(q, *(size_t *)q); }
 BOOL VirtualLock(void *p, size_t n) { return !mlock(p, n); }
 BOOL VirtualUnlock(void *p, size_t n) { return !munlock(p, n); }
-BOOL GlobalMemoryStatusEx(MEMORYSTATUSEX *m) { FILE *f = fopen("/proc/meminfo", "r"); char t[200]; unsigned long long k = 1 << 20; if (f) { while (fgets(t, sizeof t, f)) if (sscanf(t, "MemAvailable: %llu", &k) == 1) break; fclose(f); } m->ullAvailPhys = k * 1024; return TRUE; }
+BOOL GlobalMemoryStatusEx(MEMORYSTATUSEX *m) { FILE *f = fopen("/proc/meminfo", "r"); char t[200]; unsigned long long k = 1 << 20; if (f) { while (fgets(t, sizeof t, f)) if (!strncmp(t, "MemAvailable:", 13)) { k = 0; for (char *q = t + 13; *q; q++) if (*q >= '0' && *q <= '9') k = k * 10 + (unsigned)(*q - '0'); break; }      /* sscanf would need a newer libc than we ask for */ fclose(f); } m->ullAvailPhys = k * 1024; return TRUE; }
 void GetSystemInfo(SYSTEM_INFO *s) { long n = sysconf(_SC_NPROCESSORS_ONLN); s->dwNumberOfProcessors = n < 1 ? 1 : (DWORD)n; }
 
 /* ---------- threads ---------- */
